@@ -2,7 +2,7 @@ import { isIlsAccount } from '../utils/currencies'
 import { useState, useEffect, useRef } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import useStore from '../store/useStore'
-import { baseToBank, incomeRemainingBase, isOutgoingIncomeItem, sortIncomeItems, groupIncomeSections, localDateStr } from '../lib/incomeMath'
+import { baseToBank, incomeRemainingBase, isOutgoingIncomeItem } from '../lib/incomeMath'
 import Modal, { Field, Input, Select, Textarea, SaveButton, DeleteButton } from '../components/Modal'
 import TimePicker from '../components/TimePicker'
 import Backdrop from '../components/Backdrop'
@@ -574,8 +574,6 @@ export default function IncomePage() {
   const totalPendingBank = pendingIncoming.reduce((s, f) => s + baseToBank(f, incomeRemainingBase(f)), 0)
   const totalPendingOutgoing = pending.filter(f => isOutgoingIncomeItem(f)).reduce((s, f) => s + Math.abs(f.amount || 0), 0)
   const totalPendingUsd = pending.filter(f => !isOutgoingIncomeItem(f) && f.currency === 'USD').reduce((s, f) => s + incomeRemainingBase(f), 0)
-  // רשימה ממוינת לפי תאריך ומקובצת לפי חודש (באיחור / חודש / ללא תאריך)
-  const sections = groupIncomeSections(sortIncomeItems(visible), { todayStr: localDateStr(), withStatus: filter === 'all' })
 
   const location = useLocation()
   const navigate = useNavigate()
@@ -1069,9 +1067,8 @@ export default function IncomePage() {
     return p3 > Math.ceil(roundUpQuarter(ws.hours) / 2) * p12
   }
 
-  const save = () => {
-    if (savingRef.current) return   // הגנה מפני לחיצה כפולה — שמירה אחת בלבד לכל פתיחת חלון
-    savingRef.current = true
+  // גוף השמירה (בלי נעילה ובלי סגירת חלון). עטוף ב-save() למטה — כדי שכשל לא ישאיר את החלון פתוח ואת הנעילה תקועה.
+  const saveNow = () => {
     // אם יש רישום תקף בטופס הרישום החדש שלא נלחץ "+ הוסף רישום" — להוסיפו אוטומטית
     let sessions = form.sessions || []
     const pending = newSess.date ? buildSessionFromNewSess(editingSessId) : null
@@ -1105,7 +1102,28 @@ export default function IncomePage() {
       updateFutureIncome(modal.item.id, data)
       bubbleIncomeToTop(modal.item.id)
     }
+  }
+  const save = () => {
+    if (savingRef.current) return   // הגנה מפני לחיצה כפולה — שמירה אחת בלבד לכל פתיחת חלון
+    savingRef.current = true
+    const listBefore = useStore.getState().futureIncome
+    let failure = null
+    try { saveNow() } catch (err) { failure = err; console.error('[IncomePage.save] failed:', err) }
+    if (!failure) { closeModal(); return }
+
+    const reason = String(failure?.message || failure)
+    // המאגר מתעדכן לפני שהגיבוי המקומי בדפדפן נכתב — אם הרשימה השתנתה, ההכנסה כבר שמורה
+    const reachedStore = useStore.getState().futureIncome !== listBefore
+    if (!reachedStore) {
+      // לא נשמר כלום: החלון נשאר פתוח (כדי שלא יאבד מה שהוקלד), והנעילה משתחררת — אפשר ללחוץ "שמור" שוב
+      savingRef.current = false
+      alert('השמירה נכשלה — ההכנסה לא נשמרה. החלון נשאר פתוח כדי שלא תאבד מה שהקלדת.\nסיבה: ' + reason)
+      return
+    }
+    // נשמר במאגר, אבל שלב משני נכשל (למשל כתיבת הגיבוי המקומי). בעריכה — מקפיצים לראש בכל זאת. סוגרים ומודיעים.
+    if (modal !== 'add' && modal?.item?.id) { try { bubbleIncomeToTop(modal.item.id) } catch { /* משני */ } }
     closeModal()
+    alert('ההכנסה נשמרה, אבל אירעה שגיאה בשלב משני (למשל שמירה מקומית בדפדפן).\nסיבה: ' + reason)
   }
   const remove       = () => { if (!window.confirm('למחוק את ההכנסה?')) return; deleteFutureIncome(modal.item.id); closeModal() }
   const openReceive  = (item, e) => { e.stopPropagation(); setReceiveAccId(item.accountId || ''); setReceiveModal({ item }) }
@@ -1270,27 +1288,18 @@ export default function IncomePage() {
       </div>
 
       <div className="px-4 pt-4 space-y-3">
-        {sections.map(sec => (
-          <div key={sec.key} className="space-y-3">
-            <div className="flex items-center justify-between px-1 pt-1">
-              <span className={`text-xs font-bold ${sec.key === 'p|overdue' ? 'text-red-500' : 'text-gray-500'}`}>{sec.title}</span>
-              <span className="text-[11px] text-gray-400">
-                {sec.pending && sec.totalBank > 0 ? `${formatILS(sec.totalBank)} · ` : ''}{sec.items.length} {sec.items.length === 1 ? 'פרויקט' : 'פרויקטים'}
-              </span>
-            </div>
-            {sec.items.map(item => (
-              <IncomeCard
-                key={item.id}
-                item={item}
-                onEdit={() => openEdit(item)}
-                onReceive={(e) => openReceive(item, e)}
-                onUndo={(e) => undoReceived(item.id, e)}
-                onWorkLog={(e) => openWorkLog(item, e)}
-                onClose={(e) => closeProject(item.id, e)}
-                onReopen={(e) => reopenProject(item.id, e)}
-              />
-            ))}
-          </div>
+        {/* סדר הרשימה = סדר המאגר: הכנסה חדשה נכנסת לראש, ושמירת שינוי מקפיצה אותה לראש (bubbleIncomeToTop) */}
+        {visible.map(item => (
+          <IncomeCard
+            key={item.id}
+            item={item}
+            onEdit={() => openEdit(item)}
+            onReceive={(e) => openReceive(item, e)}
+            onUndo={(e) => undoReceived(item.id, e)}
+            onWorkLog={(e) => openWorkLog(item, e)}
+            onClose={(e) => closeProject(item.id, e)}
+            onReopen={(e) => reopenProject(item.id, e)}
+          />
         ))}
         {visible.length === 0 && (
           <div className="card p-8 text-center text-gray-400">
