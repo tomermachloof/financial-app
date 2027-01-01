@@ -1,5 +1,23 @@
 // ── Core financial calculations ────────────────────────────────────────────
 import { isForeign, toILS, isOtherFxAccount } from './currencies'
+import { baseToBank, incomeRemainingBase } from '../lib/incomeMath'
+
+// ── הכנסות עתידיות בתחזית ──────────────────────────────────────────────
+// כל הסכומים בתחזית הם מה שבפועל יגיע לבנק: יתרה שטרם התקבלה (אחרי תשלומים חלקיים ופעימות שכבר זוכו)
+// × עמלת סוכן × מע״מ — בדיוק כמו הזיכוי ב"התקבל" בעמוד ההכנסות ובאישור בדשבורד.
+// פריט "תשלום"/יוצא נשאר כפי שהיה (ללא עמלה/מע״מ).
+
+// מפרק הכנסה עם פעימות ללוח אירועים: כל פעימה שטרם התקבלה בתאריך שלה, ויתרה שלא משויכת לפעימה
+// (פעימות ללא תאריך + מה שהפעימות לא מכסות) שנשארת בתאריך הפרויקט.
+const splitFutureIncome = (f) => {
+  const all = [...(f.scheduledPayments || [])].sort((a, b) => (a.dueDate || '9999').localeCompare(b.dueDate || '9999'))
+  const pending = all.filter(p => !p.receivedAt)
+  const dated = pending.filter(p => p.dueDate).map(p => ({ pulse: p, index: all.indexOf(p) + 1, total: all.length }))
+  const pulsesSum = pending.reduce((s, p) => s + (Number(p.amount) || 0), 0)
+  const undatedSum = pending.filter(p => !p.dueDate).reduce((s, p) => s + (Number(p.amount) || 0), 0)
+  const leftover = Math.max(0, incomeRemainingBase(f) - pulsesSum)
+  return { dated, projectBase: Math.round((undatedSum + leftover) * 100) / 100 }
+}
 
 /**
  * מחשב כמה תשלומים בוצעו עד היום
@@ -294,15 +312,41 @@ export const getMonthEvents = (year, month, loans, expenses, rentalIncome, futur
 
   // הכנסות עתידיות / תשלומים חד-פעמיים לחודש זה
   futureIncome.forEach(f => {
-    if (f.expectedDate && f.status === 'pending') {
+    if (f.status !== 'pending') return
+    const isPayment = f.isPayment || (f.amount || 0) < 0
+
+    // הכנסה עם פעימות: כל פעימה שטרם התקבלה מוצגת בתאריך שלה (לא הכול ביום אחד)
+    if (!isPayment && (f.scheduledPayments || []).length > 0) {
+      const { dated, projectBase } = splitFutureIncome(f)
+      dated.forEach(({ pulse, index, total }) => {
+        const pd = new Date(pulse.dueDate)
+        if (pd.getFullYear() === year && pd.getMonth() + 1 === month) {
+          events.push({
+            id: `${f.id}__sp_${pulse.id}`, day: pd.getDate(),
+            name: `${f.name} · פעימה ${index}/${total}`,
+            amount: baseToBank(f, Number(pulse.amount) || 0), type: 'future', color: 'blue',
+          })
+        }
+      })
+      if (projectBase > 0.5 && f.expectedDate) {
+        const d = new Date(f.expectedDate)
+        if (d.getFullYear() === year && d.getMonth() + 1 === month) {
+          events.push({ id: f.id, day: d.getDate(), name: f.name, amount: baseToBank(f, projectBase), type: 'future', color: 'blue' })
+        }
+      }
+      return
+    }
+
+    if (f.expectedDate) {
       const d = new Date(f.expectedDate)
       if (d.getFullYear() === year && d.getMonth() + 1 === month) {
-        const isPayment = f.isPayment || (f.amount || 0) < 0
         const mKey = `${year}-${String(month).padStart(2, '0')}`
         const hasOvr = f.monthlyAmounts && f.monthlyAmounts[mKey] != null
         const baseAmt = hasOvr ? f.monthlyAmounts[mKey] : (f.amount || 0)
         const received = !isPayment ? (f.payments || []).reduce((s, p) => s + p.amount, 0) : 0
-        const amt = baseAmt - received
+        const remaining = baseAmt - received
+        // הכנסה: מה שיגיע לבנק (אחרי עמלה/מע״מ); תשלום יוצא — כפי שהיה
+        const amt = isPayment ? remaining : baseToBank(f, Math.max(0, remaining))
         events.push({
           id: f.id, day: d.getDate(), name: f.name,
           amount: amt, type: isPayment ? 'expense' : 'future',
@@ -477,7 +521,10 @@ export const getUpcomingEvents = (loans, expenses, rentalIncome, futureIncome, d
         const hasOvr = f.monthlyAmounts && f.monthlyAmounts[mKey] != null
         const baseAmt = hasOvr ? f.monthlyAmounts[mKey] : (f.amount || 0)
         const received = !isPayment ? (f.payments || []).reduce((s, p) => s + p.amount, 0) : 0
-        const amt = baseAmt - received
+        const remaining = baseAmt - received
+        // הכנסה: מה שבפועל יגיע לבנק (אחרי עמלת סוכן ומע״מ) — וזה גם הסכום שיזוכה באישור בדשבורד.
+        // תשלום יוצא — כפי שהיה. (פעימות: האישור בדשבורד נשאר ברמת הפרויקט; לוח השנה מציג כל פעימה בתאריכה)
+        const amt = isPayment ? remaining : baseToBank(f, Math.max(0, remaining))
         const ev = { id: f.id, name: f.name, amount: amt, date: d, type: isPayment ? 'expense' : 'future', color: isPayment ? 'red' : 'blue' }
         if (f.accountId) ev.accountId = f.accountId
         events.push(ev)

@@ -4,6 +4,10 @@
 // ללא שום חישוב של עמלת סוכן / מע״מ — רק סכום גולמי.
 
 import { formatDate } from '../utils/formatters'
+import { describePhotoDayCalc } from './payCalc'
+
+// סכום באגורות רק כשצריך: 3,312.5 / 3,000
+const fmtMoney = (n) => Number(n || 0).toLocaleString('he-IL', { maximumFractionDigits: 2 })
 
 // חישוב משך מדויק בין שני זמנים HH:MM → "X שעות ו-Y דקות" או "X שעות"
 const exactDuration = (start, end) => {
@@ -80,6 +84,13 @@ const describeSessionHtml = (ws) => {
     } else if (!useTravel && ws.shootStart && ws.shootEnd) {
       const dur = exactDuration(ws.shootStart, ws.shootEnd)
       if (dur) lines.push(`<span style="color:${calcColor};font-weight:700;font-size:11px;">${dur} (צילום)</span>`)
+    }
+
+    // פירוט חישוב הסכום — כדי שהסוכנות תוכל לאמת כל שורה (בסיס, שעות נוספות לפי מדרגה)
+    const calcD = describePhotoDayCalc(ws)
+    if (calcD) {
+      const calcLines = calcD.lines.map(l => `${escapeHtml(l.label)} — ₪${fmtMoney(l.amount)}`).join('<br>')
+      lines.push(`<span style="display:block;margin-top:4px;padding-top:3px;border-top:1px dashed #d1d5db;font-size:10px;color:#4b5563;font-weight:400;">חישוב (${calcD.hours} שעות, יום של ${calcD.baseHours} שעות):<br>${calcLines}</span>`)
     }
 
     return lines.join('<br>')
@@ -216,8 +227,10 @@ export function buildReportSummaryText(item, options = {}) {
   if (sessions.length > 0) {
     sessions.forEach(ws => {
       const d = ws.date ? formatDate(ws.date) : 'ללא תאריך'
-      const amt = isCommercial ? '' : ` — ₪${(ws.amount || 0).toLocaleString()}`
+      const amt = isCommercial ? '' : ` — ₪${fmtMoney(ws.amount)}`
       lines.push(`• ${d} — ${ws.type || '—'}${amt}`)
+      const calcD = isCommercial ? null : describePhotoDayCalc(ws)
+      if (calcD) lines.push(`   ↳ ${calcD.hours} שעות (יום של ${calcD.baseHours}): ${calcD.lines.map(l => `${l.label} ₪${fmtMoney(l.amount)}`).join(' | ')}`)
     })
     lines.push('')
   }

@@ -2,13 +2,19 @@ import { isIlsAccount } from '../utils/currencies'
 import { useState, useEffect, useRef } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import useStore from '../store/useStore'
+import { baseToBank, incomeRemainingBase, isOutgoingIncomeItem, sortIncomeItems, groupIncomeSections, localDateStr } from '../lib/incomeMath'
 import Modal, { Field, Input, Select, Textarea, SaveButton, DeleteButton } from '../components/Modal'
 import TimePicker from '../components/TimePicker'
 import Backdrop from '../components/Backdrop'
 import PartialPaymentModal from '../components/PartialPaymentModal'
 import { exportIncomeReport, buildReportSummaryText, projectStartDate } from '../lib/exportIncomeReport'
+import {
+  DEFAULT_OT_TIERS, STANDARD_BASE_HOURS, roundUpQuarter, timeDiffHours,
+  computePhotoDayAmount, computeRehearsalAmount, shiftTiers, validateTiers, describePhotoDayCalc,
+} from '../lib/payCalc'
 import { calcDistanceFromHome } from '../lib/distanceCalc'
 import { analyzeContractDoc } from '../lib/analyzeContractDoc'
+import { buildScanReview, applyScanResult } from '../lib/contractScan'
 import { formatILS, formatDate, daysUntil, urgencyClass, urgencyLabel } from '../utils/formatters'
 
 // ── Ka-ching coin sound ──────────────────────────────────────────────
@@ -36,112 +42,12 @@ const offsetTime = (hhmm, hourDelta) => {
   return `${hh}:${mm}`
 }
 
-const roundUpQuarter = (h) => {
-  const n = Number(h)
-  if (!Number.isFinite(n) || n <= 0) return 0
-  return Math.ceil(n * 4) / 4
-}
-
-// Difference between two "HH:MM" strings in decimal hours.
-// If end < start, assumes end is next day (e.g. shoot ended after midnight).
-const timeDiffHours = (start, end) => {
-  if (!start || !end) return 0
-  const [sh, sm] = String(start).split(':').map(Number)
-  const [eh, em] = String(end).split(':').map(Number)
-  if (Number.isNaN(sh) || Number.isNaN(eh)) return 0
-  let diff = (eh + (em || 0) / 60) - (sh + (sm || 0) / 60)
-  if (diff < 0) diff += 24
-  return diff
-}
-
 // Format a decimal hours value nicely: 10.25 → "10:15", 10.5 → "10:30"
 const fmtHoursHM = (h) => {
   const n = Number(h) || 0
   const hours = Math.floor(n)
   const mins = Math.round((n - hours) * 60)
   return `${hours}:${String(mins).padStart(2, '0')}`
-}
-
-// Default overtime tiers for a photo day — Sun-Thu
-// "fromHour: 11" means "the 11th hour and onwards" — i.e. once accumulated work hours cross 10
-const DEFAULT_OT_TIERS = [
-  { fromHour: 11, pct: 125 },
-  { fromHour: 13, pct: 150 },
-  { fromHour: 15, pct: 200 },
-]
-
-// Compute a photo day amount given total work hours, photo day rate, and overtime tiers
-// Returns { baseAmt, overtimeAmt, total, breakdown: [{ label, amount }] }
-const computePhotoDayAmount = (workHours, rate, tiers) => {
-  const hours = roundUpQuarter(workHours)
-  const r = Number(rate) || 0
-  if (hours <= 0 || r <= 0) return { baseAmt: 0, overtimeAmt: 0, total: 0, breakdown: [] }
-
-  const hourlyBase = r / 10
-  const breakdown = [{ label: `יום בסיס (עד 10 שעות)`, amount: r }]
-
-  if (hours <= 10) {
-    return { baseAmt: r, overtimeAmt: 0, total: r, breakdown }
-  }
-
-  // Sort tiers and convert fromHour (user-facing) to accumulated-hour thresholds
-  // "fromHour: 11" → starts at accumulated hour 10.0
-  const sortedTiers = [...(tiers || [])]
-    .map(t => ({ startAcc: (Number(t.fromHour) || 0) - 1, pct: Number(t.pct) || 0 }))
-    .filter(t => t.startAcc >= 10 && t.pct > 0)
-    .sort((a, b) => a.startAcc - b.startAcc)
-
-  let overtimeAmt = 0
-
-  if (sortedTiers.length === 0) {
-    // No tiers defined — treat overtime as base rate
-    const extra = hours - 10
-    overtimeAmt = extra * hourlyBase
-    breakdown.push({ label: `שעות נוספות: ${extra} × ₪${hourlyBase.toFixed(0)}`, amount: overtimeAmt })
-    return { baseAmt: r, overtimeAmt, total: r + overtimeAmt, breakdown }
-  }
-
-  for (let i = 0; i < sortedTiers.length; i++) {
-    const start = sortedTiers[i].startAcc
-    const end = i + 1 < sortedTiers.length ? sortedTiers[i + 1].startAcc : Infinity
-    if (hours <= start) break
-    const hoursInRange = Math.min(hours, end) - start
-    if (hoursInRange <= 0) continue
-    const rangeAmt = hoursInRange * hourlyBase * (sortedTiers[i].pct / 100)
-    overtimeAmt += rangeAmt
-    const rangeLabel = end === Infinity
-      ? `שעות ${start + 1}+: ${hoursInRange} × ₪${hourlyBase.toFixed(0)} × ${sortedTiers[i].pct}%`
-      : `שעות ${start + 1}–${end}: ${hoursInRange} × ₪${hourlyBase.toFixed(0)} × ${sortedTiers[i].pct}%`
-    breakdown.push({ label: rangeLabel, amount: rangeAmt })
-  }
-
-  return { baseAmt: r, overtimeAmt, total: r + overtimeAmt, breakdown }
-}
-
-// חישוב שכר חזרה/מדידה (קולנוע/טלוויזיה) — לפי שח״ם.
-// pct12   = אחוז לכל בלוק של עד שעתיים (ברירת מחדל 15%).
-// pct3plus = רצפת אחוז לחזרה *בודדת* בכל הפרויקט (ברירת מחדל 30%, עד 4 שעות).
-// isSingle = האם זו החזרה/מדידה היחידה בפרויקט.
-//   • בודדת: 30% עד 4 שעות; מעבר ל-4 שעות ממשיך 15% לכל בלוק שעתיים נוסף.
-//   • שתיים ומעלה: כל אחת = 15% לכל בלוק של עד שעתיים (≤2ש'=15%, ≤4ש'=30%, ≤6ש'=45%...).
-const computeRehearsalAmount = (hours, rate, pct12, pct3plus, isSingle = false) => {
-  const h = roundUpQuarter(hours)
-  const r = Number(rate) || 0
-  if (h <= 0 || r <= 0) return { total: 0, breakdown: [] }
-  const pct12n = Number(pct12) || 15   // אחוז לכל בלוק שעתיים
-  const pct3n  = Number(pct3plus) || 30 // רצפת אחוז לחזרה בודדת
-  const blocks = Math.ceil(h / 2)
-  const blocksPct = blocks * pct12n
-  const breakdown = []
-  let pct
-  if (isSingle && pct3n > blocksPct) {
-    pct = pct3n
-    breakdown.push({ label: `חזרה בודדת בפרויקט (עד 4 שעות): ₪${r} × ${pct3n}%`, amount: r * pct3n / 100 })
-  } else {
-    pct = blocksPct
-    breakdown.push({ label: `${blocks} × בלוק שעתיים: ₪${r} × ${pct12n}%`, amount: r * blocksPct / 100 })
-  }
-  return { total: r * pct / 100, breakdown }
 }
 
 // חזרה ומדידה נחשבות אותו דבר לחוק — נספרות יחד ומשפיעות זו על זו. הסוג לתיעוד בלבד.
@@ -168,7 +74,7 @@ const COMMERCIAL_PLATFORMS = ['אינסטגרם','טיקטוק','יוטיוב','
 
 const EMPTY_INCOME = {
   name: '', amount: '', expectedDate: '', notes: '', accountId: '',
-  sessions: [], agentCommission: false, addVat: false, invoiceSent: false, invoiceFile: null, invoiceFileName: null,
+  sessions: [], scheduledPayments: [], plannedShootDates: [], agentCommission: false, addVat: false, invoiceSent: false, invoiceFile: null, invoiceFileName: null,
   owner: 'tomer',
   projectType: 'film',
   // ── Film rate defaults ──
@@ -176,6 +82,10 @@ const EMPTY_INCOME = {
   rehearsalPct12: 15,
   rehearsalPct3plus: 30,
   overtimeTiers: DEFAULT_OT_TIERS,
+  // שעות יום הצילום הכלולות בתעריף לפי החוזה (ברירת מחדל שח"ם: 10) — שעות נוספות נספרות רק אחריהן
+  baseHours: STANDARD_BASE_HOURS,
+  // ערך שעה נוספת קבוע אם החוזה קובע כזה (ריק = תעריף היום ÷ שעות היום)
+  overtimeHourlyRate: '',
   // ── Theater rate defaults ──
   theaterShowPrice: '',
   theaterMonthlyRehearsal: '',
@@ -192,6 +102,8 @@ const EMPTY_INCOME = {
   dubbingFirstHourRate: 300,
   dubbingHalfHourRate: 150,
   dubbingSongBonus: 150,
+  dubbingTrailerFee: 200,     // טריילר — סכום קבוע (ברירת מחדל שח"ם)
+  dubbingFilmHourRate: 166,   // סרט — תעריף לשעה (ברירת מחדל שח"ם)
   // ── Lecture fields ──
   lectureEventType: '',
   lectureClient: '',
@@ -426,6 +338,29 @@ const COMMERCIAL_TYPE_LABELS = {
 }
 const EMPTY_SESSION = { type: 'יום צילום', date: '', amount: '', notes: '', location: '' }
 
+// ── קבצים מצורפים לפרויקט: קריאה ומיזוג בלי כפילויות ובלי דריסה ──
+const readFileAsDataUrl = (file) => new Promise((resolve, reject) => {
+  const reader = new FileReader()
+  reader.onload = () => resolve(reader.result)
+  reader.onerror = reject
+  reader.readAsDataURL(file)
+})
+const sameFileEntry = (a, b) =>
+  a.id === b.id || (a.type === b.type && a.fileName === b.fileName && a.file === b.file)
+// מחזיר רשימה חדשה עם הקובץ; אם אותו קובץ כבר קיים — מחזיר את הרשימה כמות שהיא
+const withFileEntry = (list, entry) =>
+  (list || []).some(f => sameFileEntry(f, entry)) ? list : [...(list || []), entry]
+
+// שדות שמתעדכנים *ישירות במאגר* בזמן שחלון העריכה פתוח (קבצים, תשלומים, פעימות, ימי צילום,
+// סטטוס קבלה). העותק שלהם בטופס נלקח בעת פתיחת החלון ולכן ישן — שליחתו בשמירה דורסת את
+// המצב העדכני (חוזה/חשבונית שצורפו, תשלום חלקי או פעימה שסומנו כמתקבלים — נעלמים).
+// לכן במצב עריכה לא שולחים אותם בשמירה; המאגר הוא מקור האמת שלהם.
+const STORE_MANAGED_FIELDS = [
+  'files', 'invoiceFile', 'invoiceFileName',
+  'payments', 'scheduledPayments', 'plannedShootDates',
+  'status', 'receivedDate', '_receivedAmt', '_receivedAccId',
+]
+
 export default function IncomePage() {
   const {
     accounts,
@@ -459,56 +394,84 @@ export default function IncomePage() {
   const [receiveModal, setReceiveModal] = useState(null) // { item }
   const [receiveAccId, setReceiveAccId] = useState('')
   const [newSess,      setNewSess]      = useState(EMPTY_NEW_SESS)
+  const [newWorkDay,   setNewWorkDay]   = useState({ date: '', startTime: '', endTime: '', location: '' })
+  const [scanWorkDaysLoading, setScanWorkDaysLoading] = useState(false)
+  const [workDayDragActive,   setWorkDayDragActive]   = useState(false)
+  const [autoOpenWorkDayEnd,  setAutoOpenWorkDayEnd]  = useState(false)
   const [distLoading,  setDistLoading]  = useState(false)
   const [showPartialModal, setShowPartialModal] = useState(false)
   const [analyzing, setAnalyzing] = useState(false)
   const [dragOver, setDragOver] = useState(false)
-  const [contractFile, setContractFile] = useState(null) // { dataUrl, fileName }
+  const [contractFile, setContractFile] = useState(null) // { dataUrl, fileName } — לתצוגת התווית בלבד
+  const [scanReview, setScanReview] = useState(null)     // { result, fileName, projectType } — מסך אישור אחרי סריקת חוזה
+
   const contractInputRef = useRef(null)
 
   const handleContractFile = async (file) => {
     if (!file) return
     setAnalyzing(true)
+    // שלב 1: שומרים את החוזה עצמו *לפני* הניתוח — כך הוא לעולם לא הולך לאיבוד, גם אם הניתוח נכשל.
+    //   • פרויקט קיים: מצורף מיד לפרויקט (שמירה מיידית, בלי לחכות ללחיצה על "שמור").
+    //   • פרויקט חדש: נכנס לרשימת הקבצים של הטופס ונשמר עם הפרויקט.
+    let dataUrl
+    try {
+      dataUrl = await readFileAsDataUrl(file)
+    } catch {
+      alert('לא הצלחתי לקרוא את הקובץ')
+      setAnalyzing(false)
+      return
+    }
+    const entry = { id: 'contract_' + Date.now(), type: 'contract', file: dataUrl, fileName: file.name, uploadedAt: new Date().toISOString() }
+    const attachedNow = modal !== 'add' && !!modal?.item
+    if (attachedNow) appendFileToItem(modal.item.id, entry)
+    else setForm(f => ({ ...f, files: withFileEntry(Array.isArray(f.files) ? f.files : [], entry) }))
+    setContractFile({ dataUrl, fileName: file.name })
+    const keptNote = attachedNow ? '\nהחוזה צורף לפרויקט (ניתן למלא את הפרטים ידנית).' : '\nהחוזה יישמר עם הפרויקט (ניתן למלא את הפרטים ידנית).'
+    // שלב 2: ניתוח החוזה ומילוי השדות
     try {
       const result = await analyzeContractDoc(file, form.projectType)
       if (result.error) {
-        alert('שגיאה בניתוח: ' + result.error)
+        alert('שגיאה בניתוח: ' + result.error + keptNote)
         setAnalyzing(false)
         return
       }
-      // שמירת קובץ החוזה
-      const reader = new FileReader()
-      reader.onload = ev => setContractFile({ dataUrl: ev.target.result, fileName: file.name })
-      reader.readAsDataURL(file)
-      // מילוי אוטומטי של השדות שחזרו מהניתוח
-      setForm(prev => {
-        const updated = { ...prev }
-        if (result.name) updated.name = result.name
-        if (result.amount != null) updated.amount = result.amount
-        if (result.expectedDate) updated.expectedDate = result.expectedDate
-        if (result.notes) updated.notes = result.notes
-        // agentCommission ו-addVat נשארים ידניים — לא ממלאים מהחוזה
-        // Film fields
-        if (result.photoDayRate != null) updated.photoDayRate = result.photoDayRate
-        if (result.rehearsalPct12 != null) updated.rehearsalPct12 = result.rehearsalPct12
-        if (result.rehearsalPct3plus != null) updated.rehearsalPct3plus = result.rehearsalPct3plus
-        if (result.overtimeTiers) updated.overtimeTiers = result.overtimeTiers
-        // Theater fields
-        if (result.theaterShowPrice != null) updated.theaterShowPrice = result.theaterShowPrice
-        if (result.theaterMonthlyRehearsal != null) updated.theaterMonthlyRehearsal = result.theaterMonthlyRehearsal
-        if (result.theaterRehearsalTotal != null) updated.theaterRehearsalTotal = result.theaterRehearsalTotal
-        if (result.theaterPostRehearsal != null) updated.theaterPostRehearsal = result.theaterPostRehearsal
-        // Commercial fields
-        if (result.commercialClient) updated.commercialClient = result.commercialClient
-        if (Array.isArray(result.commercialPlatformList))
-          updated.commercialPlatformList = result.commercialPlatformList.filter(p => COMMERCIAL_PLATFORMS.includes(p))
-        if (result.commercialShootDaysContract != null) updated.commercialShootDaysContract = result.commercialShootDaysContract
-        return updated
-      })
+      // לא ממלאים את הטופס ישר: מציגים מסך אישור עם כל תנאי שנקרא (וציטוט מהחוזה) — ורק אחרי אישור המשתמש
+      // התנאים נכנסים לטופס (ראה confirmScanReview).
+      setScanReview({ result, fileName: file.name, projectType: form.projectType })
     } catch (err) {
-      alert('שגיאה: ' + (err.message || err))
+      alert('שגיאה: ' + (err.message || err) + keptNote)
     }
     setAnalyzing(false)
+  }
+
+  // מוסיף קובץ לפרויקט קיים. קורא את המצב החי מהמאגר ברגע הכתיבה (ולא עותק ישן מהטופס/מהרינדור),
+  // מאחד בלי לדרוס קבצים אחרים, ולא מוסיף את אותו קובץ פעמיים. הכתיבה למאגר נשמרת מיד לענן.
+  const appendFileToItem = (itemId, entry) => {
+    const live = useStore.getState().futureIncome.find(f => f.id === itemId)
+    if (!live) return
+    const current = getFilesFromItem(live)
+    const next = withFileEntry(current, entry)
+    if (next === current) return
+    updateFutureIncome(itemId, { files: next })
+  }
+
+  // אישור מסך הבדיקה אחרי סריקת חוזה — רק עכשיו התנאים נכנסים לטופס.
+  const confirmScanReview = () => {
+    if (!scanReview) return
+    const { result, projectType } = scanReview
+    const isEdit = modal !== 'add' && !!modal?.item
+    const live = isEdit ? useStore.getState().futureIncome.find(f => f.id === modal.item.id) : null
+    // בעריכה פעימות/ימי צילום נשמרים ישר במאגר — לכן בודקים "האם כבר קיימים" מול המאגר ולא מול העותק הישן שבטופס
+    const base = isEdit ? { ...form, scheduledPayments: live?.scheduledPayments || [], plannedShootDates: live?.plannedShootDates || [] } : form
+    const updated = applyScanResult(base, result, projectType, { platforms: COMMERCIAL_PLATFORMS })
+    setForm(updated)
+    if (isEdit) {
+      const patch = {}
+      if (updated.scheduledPayments !== base.scheduledPayments) patch.scheduledPayments = updated.scheduledPayments
+      if (updated.plannedShootDates !== base.plannedShootDates) patch.plannedShootDates = updated.plannedShootDates
+      if (Object.keys(patch).length) updateFutureIncome(modal.item.id, patch)
+    }
+    setScanReview(null)
   }
 
   // ── Helper: files תאימות לאחור לשדה invoiceFile הישן ──
@@ -530,6 +493,70 @@ export default function IncomePage() {
   const closeProject  = (id, e) => { e.stopPropagation(); updateFutureIncome(id, { isWorkLog: false }) }
   const reopenProject = (id, e) => { e.stopPropagation(); updateFutureIncome(id, { isWorkLog: true  }) }
 
+  // ── ימי צילום מתוכננים (plannedShootDates) ──
+  // נשמרים על ה-form; במצב עריכה גם נשמרים מיד לפריט (שמירה מיידית)
+  const persistPlanned = (next) => {
+    setForm(f => ({ ...f, plannedShootDates: next }))
+    if (modal !== 'add' && modal?.item) updateFutureIncome(modal.item.id, { plannedShootDates: next })
+  }
+  const addWorkDayToForm = () => {
+    if (!newWorkDay.date) return
+    const wd = {
+      id: 'wd' + Date.now(),
+      date: newWorkDay.date,
+      startTime: newWorkDay.startTime || null,
+      endTime: newWorkDay.endTime || null,
+      location: newWorkDay.location || null,
+    }
+    persistPlanned([...(form.plannedShootDates || []), wd])
+    setNewWorkDay({ date: '', startTime: '', endTime: '', location: '' })
+  }
+  const removeWorkDayFromForm = (id) => {
+    persistPlanned((form.plannedShootDates || []).filter(d => d.id !== id))
+  }
+  // סריקת מסמך → חילוץ ימי עבודה/צילום והוספתם (ללא כפילויות)
+  const scanWorkDays = async (file) => {
+    if (!file) return
+    setScanWorkDaysLoading(true)
+    try {
+      // שומרים את המסמך הנסרק ל"קבצים מצורפים" — תמיד, גם אם הניתוח לא מצא ימי עבודה
+      // או נכשל, כדי שהמסמך המקורי (לוז/תיאום צילומים) לעולם לא ילך לאיבוד.
+      try {
+        const dataUrl = await readFileAsDataUrl(file)
+        const fileEntry = { id: 'f' + Date.now(), type: 'schedule', file: dataUrl, fileName: file.name, uploadedAt: new Date().toISOString() }
+        if (modal !== 'add' && modal?.item) appendFileToItem(modal.item.id, fileEntry)
+        else setForm(f => ({ ...f, files: withFileEntry(Array.isArray(f.files) ? f.files : [], fileEntry) }))
+      } catch (fileErr) {
+        console.warn('[scanWorkDays] failed to store scanned file:', fileErr)
+      }
+
+      const result = await analyzeContractDoc(file, 'workdays')
+      if (result.error) { alert('שגיאה בסריקה: ' + result.error); return }
+      const days = (Array.isArray(result.workDays) ? result.workDays : []).filter(d => d && d.date)
+      if (days.length === 0) { alert('לא נמצאו ימי עבודה במסמך'); return }
+      const existing = form.plannedShootDates || []
+      const seen = new Set(existing.map(d => `${d.date}|${d.startTime || ''}`))
+      const additions = []
+      days.forEach((d, i) => {
+        const key = `${d.date}|${d.startTime || ''}`
+        if (seen.has(key)) return
+        seen.add(key)
+        additions.push({
+          id: 'wd' + (Date.now() + i),
+          date: d.date,
+          startTime: d.startTime || null,
+          endTime: d.endTime || null,
+          location: d.location || null,
+        })
+      })
+      if (additions.length) persistPlanned([...existing, ...additions])
+    } catch (err) {
+      alert('שגיאה: ' + (err.message || err))
+    } finally {
+      setScanWorkDaysLoading(false)
+    }
+  }
+
   // סינון לפי בעלים: 'all' מציג הכל, אחרת רק של הבעלים שנבחר
   const ownerMatches = (f) => {
     if (ownerFilter === 'all') return true
@@ -539,8 +566,16 @@ export default function IncomePage() {
   const received = futureIncome.filter(f => f.status === 'received' && ownerMatches(f))
   const visible  = filter === 'pending' ? pending : filter === 'received' ? received : futureIncome.filter(ownerMatches)
 
-  const totalPending  = pending.reduce((s, f)  => s + (f.amount || 0), 0)
-  const totalReceived = received.reduce((s, f) => s + (f.amount || 0), 0)
+  // ── סכומי הכותרת — מה שבאמת צפוי להגיע ──
+  // יתרה שטרם התקבלה (אחרי תשלומים חלקיים/פעימות שכבר זוכו), ומה שיגיע בפועל לבנק אחרי עמלת סוכן ומע״מ.
+  // תשלומים יוצאים (כמו "תשלום לאמא") ופריטי דולר לא נספרים כהכנסה ₪ — מוצגים בנפרד.
+  const pendingIncoming = pending.filter(f => !isOutgoingIncomeItem(f) && f.currency !== 'USD')
+  const totalPendingBase = pendingIncoming.reduce((s, f) => s + incomeRemainingBase(f), 0)
+  const totalPendingBank = pendingIncoming.reduce((s, f) => s + baseToBank(f, incomeRemainingBase(f)), 0)
+  const totalPendingOutgoing = pending.filter(f => isOutgoingIncomeItem(f)).reduce((s, f) => s + Math.abs(f.amount || 0), 0)
+  const totalPendingUsd = pending.filter(f => !isOutgoingIncomeItem(f) && f.currency === 'USD').reduce((s, f) => s + incomeRemainingBase(f), 0)
+  // רשימה ממוינת לפי תאריך ומקובצת לפי חודש (באיחור / חודש / ללא תאריך)
+  const sections = groupIncomeSections(sortIncomeItems(visible), { todayStr: localDateStr(), withStatus: filter === 'all' })
 
   const location = useLocation()
   const navigate = useNavigate()
@@ -567,6 +602,8 @@ export default function IncomePage() {
       rehearsalPct12: item.rehearsalPct12 ?? 15,
       rehearsalPct3plus: item.rehearsalPct3plus ?? 30,
       overtimeTiers: item.overtimeTiers || DEFAULT_OT_TIERS,
+      baseHours: item.baseHours ?? STANDARD_BASE_HOURS,
+      overtimeHourlyRate: item.overtimeHourlyRate ?? '',
       theaterShowPrice: item.theaterShowPrice ?? '',
       theaterMonthlyRehearsal: item.theaterMonthlyRehearsal ?? '',
       theaterRehearsalTotal: item.theaterRehearsalTotal ?? '',
@@ -578,6 +615,8 @@ export default function IncomePage() {
         : (item.commercialPlatform && item.commercialPlatform !== '__multi__' ? [item.commercialPlatform] : []),
       commercialPlatformOther: item.commercialPlatformOther || '',
       commercialShootDaysContract: item.commercialShootDaysContract ?? '',
+      dubbingTrailerFee: item.dubbingTrailerFee ?? 200,
+      dubbingFilmHourRate: item.dubbingFilmHourRate ?? 166,
       lectureEventType: item.lectureEventType ?? '',
       lectureClient: item.lectureClient ?? '',
       lectureCountContract: item.lectureCountContract ?? '',
@@ -612,6 +651,28 @@ export default function IncomePage() {
     navigate('/income', { replace: true, state: {} })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [location.state?.newProjectType])
+
+  // תנאי החוזה שמשפיעים על חישוב יום צילום: כמה שעות כולל התעריף, וערך שעה קבוע (אם החוזה קובע כזה).
+  // בלי ערכים — ברירת מחדל שח"ם (10 שעות, ערך שעה = תעריף ÷ שעות היום).
+  const photoDayOpts = {
+    baseHours: Number(form.baseHours) > 0 ? Number(form.baseHours) : STANDARD_BASE_HOURS,
+    hourlyRate: Number(form.overtimeHourlyRate) > 0 ? Number(form.overtimeHourlyRate) : null,
+  }
+
+  // שינוי "שעות יום לפי החוזה": המדרגות זזות איתן (יום של 12 שעות → השעות הנוספות מתחילות בשעה 13),
+  // כך שלעולם לא נשארת מדרגה שמתחילה בתוך שעות היום. ההזזה מצטברת נכון גם בהקלדה ספרה-ספרה.
+  const setBaseHours = (raw) => {
+    setForm(f => {
+      const oldB = Number(f.baseHours) > 0 ? Number(f.baseHours) : STANDARD_BASE_HOURS
+      const newB = Number(raw) > 0 ? Number(raw) : STANDARD_BASE_HOURS
+      const delta = newB - oldB
+      return {
+        ...f,
+        baseHours: raw,
+        overtimeTiers: delta !== 0 ? shiftTiers(f.overtimeTiers || DEFAULT_OT_TIERS, delta) : f.overtimeTiers,
+      }
+    })
+  }
 
   // Effective work hours for the photo day session preview:
   // manual override (workHours field) takes precedence, otherwise computed from shoot times
@@ -662,7 +723,7 @@ export default function IncomePage() {
       const hoursForCalc = useTravel ? travelH : shootH
       const rate = Number(form.photoDayRate) || 0
       const tiers = form.overtimeTiers || DEFAULT_OT_TIERS
-      const calc = computePhotoDayAmount(hoursForCalc, rate, tiers)
+      const calc = computePhotoDayAmount(hoursForCalc, rate, tiers, photoDayOpts)
       const finalAmt = newSess.manualMode ? (Number(newSess.manualAmount) || 0) : calc.total
       if (finalAmt < 0) return null
       if (finalAmt === 0 && !newSess.manualMode) return null
@@ -681,6 +742,11 @@ export default function IncomePage() {
         useTravelForCalc: useTravel,
         photoDayRateUsed: rate,
         tiersUsed: tiers,
+        // תמונת מצב של תנאי החוזה ושל החישוב עצמו — כדי שאפשר יהיה להוכיח כל יום מול הסוכנות
+        baseHoursUsed: calc.baseHours,
+        hourlyRateUsed: photoDayOpts.hourlyRate ?? null,
+        hoursForCalc: calc.hours,
+        breakdown: newSess.manualMode ? null : calc.breakdown,
         baseAmt: calc.baseAmt,
         overtimeAmt: calc.overtimeAmt,
         manualMode: !!newSess.manualMode,
@@ -798,7 +864,7 @@ export default function IncomePage() {
     }
     // טריילר — ₪200 קבוע
     if (form.projectType === 'dubbing' && t === 'טריילר') {
-      return { id, type: t, date: newSess.date || null, dubbingLocation: newSess.dubbingLocation || null, amount: 200, notes: newSess.notes || null }
+      return { id, type: t, date: newSess.date || null, dubbingLocation: newSess.dubbingLocation || null, amount: Number(form.dubbingTrailerFee) || 200, notes: newSess.notes || null }
     }
     // סרט — שעות × ₪166
     if (form.projectType === 'dubbing' && t === 'סרט') {
@@ -806,7 +872,7 @@ export default function IncomePage() {
         ? roundUpQuarter(timeDiffHours(newSess.dubbingStart, newSess.dubbingEnd))
         : 0
       const h = newSess.dubbingHours !== '' ? Number(newSess.dubbingHours) : autoH
-      const finalAmt = newSess.manualMode ? (Number(newSess.manualAmount) || 0) : Math.round(h * 166)
+      const finalAmt = newSess.manualMode ? (Number(newSess.manualAmount) || 0) : Math.round(h * (Number(form.dubbingFilmHourRate) || 166))
       if (finalAmt <= 0 && !newSess.manualMode) return null
       return {
         id, type: t, date: newSess.date || null,
@@ -870,6 +936,8 @@ export default function IncomePage() {
   }
 
   const [editingEventIndex, setEditingEventIndex] = useState(null)
+  // רישומים שפירוט החישוב שלהם פתוח ברשימה
+  const [openCalcIds, setOpenCalcIds] = useState([])
   // מזהה של רישום שנמצא כרגע בעריכה — אם לא ריק, הוא יחליף את הישן במקומו
   const [editingSessId, setEditingSessId] = useState(null)
   // Auto-open next time picker after selecting start time
@@ -1020,23 +1088,20 @@ export default function IncomePage() {
       : sessions.length > 0
         ? totalFromSessions
         : (form.amount === '' ? null : Number(form.amount))
-    const existingFiles = Array.isArray(form.files) ? form.files : []
-    const contractEntry = contractFile ? [{
-      id: 'contract_' + Date.now(),
-      type: 'contract',
-      file: contractFile.dataUrl,
-      fileName: contractFile.fileName,
-      uploadedAt: new Date().toISOString(),
-    }] : []
     const data = {
       ...form,
       sessions,
       amount:       finalAmount,
       expectedDate: form.expectedDate || null,
-      files: [...existingFiles.filter(f => f.type !== 'contract'), ...contractEntry],
     }
-    if (modal === 'add') addFutureIncome(data)
-    else {
+    if (modal === 'add') {
+      // פרויקט חדש: הקבצים (חוזה / לוז שנסרקו) נמצאים ב-form.files ונשמרים עם הפרויקט
+      data.files = Array.isArray(form.files) ? form.files : []
+      addFutureIncome(data)
+    } else {
+      // פרויקט קיים: קבצים/תשלומים/פעימות מתעדכנים ישירות במאגר בזמן שהחלון פתוח — לא דורסים אותם
+      // בעותק הישן שבטופס (ראה STORE_MANAGED_FIELDS). כך חוזה שצורף לעולם לא נמחק בשמירה.
+      STORE_MANAGED_FIELDS.forEach(k => { delete data[k] })
       updateFutureIncome(modal.item.id, data)
       bubbleIncomeToTop(modal.item.id)
     }
@@ -1152,7 +1217,17 @@ export default function IncomePage() {
 
         <div className="bg-green-50 rounded-xl px-3 py-3 text-center">
           <p className="text-xs text-green-500">צפוי להגיע</p>
-          <p className="text-xl font-bold text-green-700">{formatILS(totalPending)}</p>
+          <p className="text-xl font-bold text-green-700">{formatILS(totalPendingBank)}</p>
+          <p className="text-[10px] text-green-600 opacity-70">יתרה שטרם התקבלה — כפי שתגיע לבנק</p>
+          {Math.abs(totalPendingBank - totalPendingBase) > 0.5 && (
+            <p className="text-[11px] text-gray-500 mt-0.5">יתרה בבסיס (לפני עמלת סוכן/מע״מ): {formatILS(totalPendingBase)}</p>
+          )}
+          {totalPendingUsd > 0 && (
+            <p className="text-[11px] text-gray-500 mt-0.5">בנוסף: ${new Intl.NumberFormat('en', { maximumFractionDigits: 0 }).format(totalPendingUsd)}</p>
+          )}
+          {totalPendingOutgoing > 0 && (
+            <p className="text-[11px] text-red-400 mt-0.5">תשלומים יוצאים ממתינים (לא נספרים למעלה): {formatILS(totalPendingOutgoing)}</p>
+          )}
         </div>
 
         <div className="flex gap-2 mt-3">
@@ -1195,17 +1270,27 @@ export default function IncomePage() {
       </div>
 
       <div className="px-4 pt-4 space-y-3">
-        {visible.map(item => (
-          <IncomeCard
-            key={item.id}
-            item={item}
-            onEdit={() => openEdit(item)}
-            onReceive={(e) => openReceive(item, e)}
-            onUndo={(e) => undoReceived(item.id, e)}
-            onWorkLog={(e) => openWorkLog(item, e)}
-            onClose={(e) => closeProject(item.id, e)}
-            onReopen={(e) => reopenProject(item.id, e)}
-          />
+        {sections.map(sec => (
+          <div key={sec.key} className="space-y-3">
+            <div className="flex items-center justify-between px-1 pt-1">
+              <span className={`text-xs font-bold ${sec.key === 'p|overdue' ? 'text-red-500' : 'text-gray-500'}`}>{sec.title}</span>
+              <span className="text-[11px] text-gray-400">
+                {sec.pending && sec.totalBank > 0 ? `${formatILS(sec.totalBank)} · ` : ''}{sec.items.length} {sec.items.length === 1 ? 'פרויקט' : 'פרויקטים'}
+              </span>
+            </div>
+            {sec.items.map(item => (
+              <IncomeCard
+                key={item.id}
+                item={item}
+                onEdit={() => openEdit(item)}
+                onReceive={(e) => openReceive(item, e)}
+                onUndo={(e) => undoReceived(item.id, e)}
+                onWorkLog={(e) => openWorkLog(item, e)}
+                onClose={(e) => closeProject(item.id, e)}
+                onReopen={(e) => reopenProject(item.id, e)}
+              />
+            ))}
+          </div>
         ))}
         {visible.length === 0 && (
           <div className="card p-8 text-center text-gray-400">
@@ -1414,14 +1499,19 @@ export default function IncomePage() {
                   fileName: file.name,
                   uploadedAt: new Date().toISOString(),
                 }
-                updateFutureIncome(liveItem.id, { files: [...files, newFile] })
+                // קורא את המצב החי ברגע הכתיבה — לא את הרשימה מרגע הרינדור
+                appendFileToItem(liveItem.id, newFile)
               }
               reader.readAsDataURL(file)
               e.target.value = ''
             }
 
             const removeFile = (fileId) => {
-              const newFiles = files.filter(f => f.id !== fileId)
+              const target = files.find(f => f.id === fileId)
+              const kind = target?.type === 'contract' ? 'החוזה' : 'הקובץ'
+              if (!window.confirm(`למחוק את ${kind} "${target?.fileName || ''}"?\nלא ניתן לשחזר.`)) return
+              const liveNow = useStore.getState().futureIncome.find(f => f.id === liveItem.id) || liveItem
+              const newFiles = getFilesFromItem(liveNow).filter(f => f.id !== fileId)
               const updates = { files: newFiles }
               if (fileId === 'legacy_inv') {
                 updates.invoiceFile = null
@@ -1441,11 +1531,12 @@ export default function IncomePage() {
                       {files.map(f => {
                         const isInvoice  = f.type === 'invoice'
                         const isContract = f.type === 'contract'
+                        const isSchedule = f.type === 'schedule'
                         return (
                           <div key={f.id} className="flex items-center justify-between px-3 py-2 bg-white">
                             <div className="flex items-center gap-2 min-w-0 flex-1">
-                              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ${isInvoice ? 'bg-blue-100 text-blue-700' : isContract ? 'bg-purple-100 text-purple-700' : 'bg-green-100 text-green-700'}`}>
-                                {isInvoice ? 'חשבונית' : isContract ? 'חוזה' : 'פירוט תשלום'}
+                              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ${isInvoice ? 'bg-blue-100 text-blue-700' : isContract ? 'bg-purple-100 text-purple-700' : isSchedule ? 'bg-teal-100 text-teal-700' : 'bg-green-100 text-green-700'}`}>
+                                {isInvoice ? 'חשבונית' : isContract ? 'חוזה' : isSchedule ? 'לוז ימי עבודה' : 'פירוט תשלום'}
                               </span>
                               <button type="button" onClick={() => openFile(f)} className="text-xs text-blue-600 underline truncate text-right">
                                 {f.fileName}
@@ -1459,7 +1550,12 @@ export default function IncomePage() {
                     </div>
                   )}
 
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="grid grid-cols-3 gap-2">
+                    <label className="flex items-center justify-center gap-1 border-2 border-dashed border-purple-200 rounded-xl py-2.5 cursor-pointer hover:bg-purple-50 transition-colors">
+                      <span className="text-sm">📎</span>
+                      <span className="text-xs text-purple-600 font-medium">+ חוזה</span>
+                      <input type="file" accept="image/*,application/pdf" className="hidden" onChange={addFile('contract')} />
+                    </label>
                     <label className="flex items-center justify-center gap-1 border-2 border-dashed border-blue-200 rounded-xl py-2.5 cursor-pointer hover:bg-blue-50 transition-colors">
                       <span className="text-sm">📎</span>
                       <span className="text-xs text-blue-600 font-medium">+ חשבונית</span>
@@ -1537,6 +1633,31 @@ export default function IncomePage() {
                   </button>
                 </div>
               </>
+            )
+          })()}
+
+          {/* ── תשלומים מתוכננים / פעימות (מוצג גם ביצירה וגם בעריכה) ── */}
+          {(() => {
+            const isEdit = modal !== 'add' && modal?.item
+            const liveItem = isEdit ? (futureIncome.find(f => f.id === modal.item.id) || modal.item) : null
+            const pulses = isEdit ? (liveItem.scheduledPayments || []) : (form.scheduledPayments || [])
+            const totalAmt = Number(form.amount) || liveItem?.amount || 0
+            const directPaid = (liveItem?.payments || []).reduce((s, p) => s + (p.amount || 0), 0)
+            const setPulses = (next) => {
+              if (isEdit) updateFutureIncome(liveItem.id, { scheduledPayments: next })
+              else setForm(f => ({ ...f, scheduledPayments: next }))
+            }
+            return (
+              <ScheduledPaymentsSection
+                isEdit={isEdit}
+                itemId={liveItem?.id}
+                item={liveItem}
+                pulses={pulses}
+                totalAmount={totalAmt}
+                directPaymentsTotal={directPaid}
+                onSetPulses={setPulses}
+                onViewFile={openFile}
+              />
             )
           })()}
 
@@ -1647,6 +1768,14 @@ export default function IncomePage() {
                   <Field label="תוספת שיר סולו/דואט (₪)">
                     <Input type="number" value={form.dubbingSongBonus} onChange={v => set('dubbingSongBonus', v)} />
                   </Field>
+                  <div className="grid grid-cols-2 gap-2">
+                    <Field label="טריילר — סכום קבוע (₪)">
+                      <Input type="number" value={form.dubbingTrailerFee} onChange={v => set('dubbingTrailerFee', v)} placeholder="200" />
+                    </Field>
+                    <Field label="סרט — לשעה (₪)">
+                      <Input type="number" value={form.dubbingFilmHourRate} onChange={v => set('dubbingFilmHourRate', v)} placeholder="166" />
+                    </Field>
+                  </div>
                 </div>
               </>
             ) : (
@@ -1896,6 +2025,37 @@ export default function IncomePage() {
                   <Input type="number" value={form.photoDayRate} onChange={v => set('photoDayRate', v)} placeholder="0" />
                 </Field>
                 <div className="grid grid-cols-2 gap-2">
+                  <Field label="שעות ביום צילום (לפי החוזה)" hint="ברירת מחדל שח״ם: 10">
+                    <Input type="number" value={form.baseHours} onChange={v => setBaseHours(v)} placeholder="10" />
+                  </Field>
+                  <Field label="ערך שעה נוספת (₪)" hint="ריק = תעריף ÷ שעות היום">
+                    <Input type="number" value={form.overtimeHourlyRate} onChange={v => set('overtimeHourlyRate', v)} placeholder="אוטומטי" />
+                  </Field>
+                </div>
+                {(() => {
+                  const rateN = Number(form.photoDayRate) || 0
+                  const B = photoDayOpts.baseHours
+                  const hourly = photoDayOpts.hourlyRate ?? (rateN > 0 ? rateN / B : 0)
+                  const warns = validateTiers(form.overtimeTiers || [], B)
+                  return (
+                    <div className="space-y-1 -mt-1">
+                      {rateN > 0 && (
+                        <p className="text-[11px] text-indigo-700">
+                          ערך שעה: {formatILS(hourly, { maximumFractionDigits: 2 })}
+                          {photoDayOpts.hourlyRate == null ? ` (${formatILS(rateN)} ÷ ${B})` : ' (לפי החוזה)'}
+                          {' · '}שעות נוספות מהשעה ה-{B + 1}
+                        </p>
+                      )}
+                      {B !== STANDARD_BASE_HOURS && (
+                        <p className="text-[11px] text-gray-500">החוזה קובע {B} שעות ליום (במקום 10 של שח״ם) — המדרגות למטה זזו בהתאם.</p>
+                      )}
+                      {warns.map((w, i) => (
+                        <p key={i} className="text-[11px] text-amber-700 bg-amber-50 rounded-lg px-2 py-1">⚠️ {w}</p>
+                      ))}
+                    </div>
+                  )
+                })()}
+                <div className="grid grid-cols-2 gap-2">
                   <Field label="% לכל בלוק שעתיים">
                     <Input type="number" value={form.rehearsalPct12} onChange={v => set('rehearsalPct12', v)} placeholder="15" />
                   </Field>
@@ -1940,7 +2100,7 @@ export default function IncomePage() {
                     onClick={() => {
                       const tiers = form.overtimeTiers || []
                       const last = tiers[tiers.length - 1]
-                      const nextFrom = last ? (Number(last.fromHour) || 10) + 2 : 11
+                      const nextFrom = last ? (Number(last.fromHour) || photoDayOpts.baseHours) + 2 : photoDayOpts.baseHours + 1
                       set('overtimeTiers', [...tiers, { fromHour: nextFrom, pct: 200 }])
                     }}
                     className="text-xs text-indigo-600 font-medium mt-1"
@@ -1962,7 +2122,8 @@ export default function IncomePage() {
                 {(form.sessions || []).map(ws => {
                   const isBeingEdited = editingSessId === ws.id
                   return (
-                    <div key={ws.id} className={`flex items-center justify-between px-3 py-2 ${isBeingEdited ? 'bg-indigo-50' : 'bg-white'}`}>
+                    <div key={ws.id} className={isBeingEdited ? 'bg-indigo-50' : 'bg-white'}>
+                    <div className="flex items-center justify-between px-3 py-2">
                       <div className="min-w-0 flex-1">
                         <p className="text-sm font-medium text-gray-700">{COMMERCIAL_TYPE_LABELS[ws.type] || ws.type}{isBeingEdited && <span className="text-[10px] text-indigo-600 mr-2">· בעריכה</span>}</p>
                         <p className="text-xs text-gray-400">
@@ -1999,6 +2160,39 @@ export default function IncomePage() {
                         >✕</button>
                       </div>
                     </div>
+                    <div className="px-3 pb-2">
+                    {(() => {
+                      // פירוט החישוב של יום הצילום — כדי שתמיד אפשר יהיה להוכיח מאיפה הסכום (מול הסוכנות)
+                      const d = describePhotoDayCalc(ws)
+                      if (!d) return null
+                      const open = openCalcIds.includes(ws.id)
+                      return (
+                        <div>
+                          <button
+                            type="button"
+                            onClick={() => setOpenCalcIds(ids => open ? ids.filter(i => i !== ws.id) : [...ids, ws.id])}
+                            className="text-[11px] text-indigo-500 font-medium"
+                          >{open ? 'הסתר פירוט חישוב ▴' : 'פירוט חישוב ▾'}</button>
+                          {open && (
+                            <div className="mt-1 bg-indigo-50 rounded-lg px-2 py-1.5 space-y-0.5">
+                              <p className="text-[11px] text-indigo-700 font-semibold">{d.hours} שעות · יום של {d.baseHours} שעות</p>
+                              {d.lines.map((l, i) => (
+                                <div key={i} className="flex justify-between gap-2 text-[11px] text-gray-600">
+                                  <span>{l.label}</span>
+                                  <span className="shrink-0">{formatILS(l.amount, { maximumFractionDigits: 2 })}</span>
+                                </div>
+                              ))}
+                              <div className="flex justify-between text-[11px] font-bold text-green-700 border-t border-indigo-100 pt-0.5">
+                                <span>סה״כ</span>
+                                <span>{formatILS(d.total, { maximumFractionDigits: 2 })}</span>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })()}
+                    </div>
+                    </div>
                   )
                 })}
                 {form.projectType === 'commercial' ? (
@@ -2015,6 +2209,53 @@ export default function IncomePage() {
               </div>
             )}
 
+            {/* ── ימי עבודה / צילום מתוכננים (plannedShootDates) ── */}
+            {['film', 'theater', 'commercial', 'dubbing'].includes(form.projectType) && (
+              <div className="bg-purple-100 border-2 border-purple-300 rounded-2xl p-3">
+                <div className="flex items-center justify-between mb-2.5">
+                  <span className="text-sm font-bold text-gray-700">ימי עבודה / צילום</span>
+                  <label
+                    onDragOver={e => { e.preventDefault(); setWorkDayDragActive(true) }}
+                    onDragLeave={() => setWorkDayDragActive(false)}
+                    onDrop={e => { e.preventDefault(); setWorkDayDragActive(false); scanWorkDays(e.dataTransfer.files?.[0]) }}
+                    className={`flex items-center gap-1.5 text-xs font-bold text-purple-700 border border-dashed rounded-xl px-2.5 py-1.5 cursor-pointer transition-colors ${workDayDragActive ? 'bg-purple-200 border-purple-500 ring-2 ring-purple-300' : 'bg-purple-50 border-purple-300 hover:bg-purple-100'} ${scanWorkDaysLoading ? 'opacity-60 pointer-events-none' : ''}`}
+                  >
+                    {scanWorkDaysLoading
+                      ? <svg className="animate-spin w-4 h-4 text-purple-600 shrink-0" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"/><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"/></svg>
+                      : <span className="text-sm">📄</span>}
+                    {scanWorkDaysLoading ? 'סורק...' : workDayDragActive ? 'שחרר כאן' : 'סריקת ימי עבודה'}
+                    <input type="file" accept="image/*,application/pdf" className="hidden" onChange={e => { scanWorkDays(e.target.files?.[0]); e.target.value = '' }} />
+                  </label>
+                </div>
+
+                {(form.plannedShootDates || []).length > 0 && (
+                  <div className="flex flex-col gap-1.5 mb-3">
+                    {[...(form.plannedShootDates || [])].sort((a, b) => (a.date || '').localeCompare(b.date || '')).map(d => (
+                      <div key={d.id} className="flex items-center gap-2 bg-gray-50 rounded-xl px-2.5 py-1.5 text-xs">
+                        <span className="font-bold text-gray-800 shrink-0">{d.date ? d.date.split('-').reverse().join('/') : 'ללא תאריך'}</span>
+                        {(d.startTime || d.endTime) && <span className="text-gray-500 shrink-0">{d.startTime || ''}{d.endTime ? `–${d.endTime}` : ''}</span>}
+                        {d.location && <span className="text-gray-500 truncate">· {d.location}</span>}
+                        <button type="button" onClick={() => removeWorkDayFromForm(d.id)} className="mr-auto text-gray-300 hover:text-red-500 text-sm shrink-0">✕</button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-2">
+                  <Field label="תאריך"><Input type="date" value={newWorkDay.date} onChange={v => setNewWorkDay(s => ({ ...s, date: v }))} /></Field>
+                  <Field label="מיקום"><Input value={newWorkDay.location} onChange={v => setNewWorkDay(s => ({ ...s, location: v }))} placeholder="אופציונלי" /></Field>
+                  <Field label="משעה">
+                    <TimePicker value={newWorkDay.startTime} onChange={v => setNewWorkDay(s => ({ ...s, startTime: v }))} defaultHint="10:00" label="משעה" onPicked={() => setTimeout(() => setAutoOpenWorkDayEnd(true), 150)} />
+                  </Field>
+                  <Field label="עד שעה">
+                    <TimePicker value={newWorkDay.endTime} onChange={v => setNewWorkDay(s => ({ ...s, endTime: v }))} defaultHint={offsetTime(newWorkDay.startTime, 2) || '12:00'} label="עד שעה" triggerOpen={autoOpenWorkDayEnd} onOpenHandled={() => setAutoOpenWorkDayEnd(false)} minTime={newWorkDay.startTime || null} />
+                  </Field>
+                </div>
+                <button type="button" disabled={!newWorkDay.date} onClick={addWorkDayToForm}
+                  className="w-full bg-indigo-600 disabled:opacity-40 text-white text-sm font-semibold py-2 rounded-xl mt-2">הוסף יום +</button>
+              </div>
+            )}
+
             {/* New session adder */}
             <div className="bg-gray-50 rounded-xl p-3 space-y-2">
               <div className="grid grid-cols-2 gap-2">
@@ -2025,6 +2266,25 @@ export default function IncomePage() {
                   <Input type="date" value={newSess.date} onChange={v => setNewSess(s => ({ ...s, date: v }))} />
                 </Field>
               </div>
+
+              {/* בחירה מהירה מימי הצילום המתוכננים שטרם נוצלו */}
+              {newSess.type === 'יום צילום' && (() => {
+                const usedDates = new Set((form.sessions || []).filter(s => s.id !== editingSessId).map(s => s.date).filter(Boolean))
+                const avail = (form.plannedShootDates || []).filter(d => d.date && !usedDates.has(d.date)).sort((a, b) => a.date.localeCompare(b.date))
+                if (avail.length === 0) return null
+                return (
+                  <div className="flex flex-wrap gap-1.5">
+                    <span className="text-[11px] text-gray-400 self-center">ימים מתוכננים:</span>
+                    {avail.map(d => (
+                      <button key={d.id} type="button"
+                        onClick={() => setNewSess(s => ({ ...s, date: d.date, setLocation: d.location || s.setLocation }))}
+                        className={`text-[11px] px-2 py-1 rounded-lg border ${newSess.date === d.date ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-indigo-700 border-indigo-200'}`}>
+                        {formatDate(d.date)}{d.location ? ` · ${d.location}` : ''}
+                      </button>
+                    ))}
+                  </div>
+                )
+              })()}
 
               {/* ═══ מיקום סט ═══ */}
               {newSess.type === 'יום צילום' && (
@@ -2078,9 +2338,9 @@ export default function IncomePage() {
                 const useTravel = !!newSess.useTravelForCalc && hasTravel
                 const hoursForCalc = useTravel ? travelH : shootH
                 const tiers = form.overtimeTiers || DEFAULT_OT_TIERS
-                const calc    = computePhotoDayAmount(hoursForCalc, rate, tiers)
+                const calc    = computePhotoDayAmount(hoursForCalc, rate, tiers, photoDayOpts)
                 const altCalc = hasTravel && shootH > 0
-                  ? computePhotoDayAmount(useTravel ? shootH : travelH, rate, tiers)
+                  ? computePhotoDayAmount(useTravel ? shootH : travelH, rate, tiers, photoDayOpts)
                   : null
                 const finalAmt = newSess.manualMode ? (Number(newSess.manualAmount) || 0) : calc.total
                 const canAdd = newSess.manualMode ? newSess.manualAmount !== '' : finalAmt > 0
@@ -2617,7 +2877,7 @@ export default function IncomePage() {
                   <div className="bg-pink-100 rounded-xl p-3">
                     <div className="flex justify-between text-sm">
                       <span className="font-semibold text-gray-700">סה״כ</span>
-                      <span className="font-bold text-pink-700">₪200</span>
+                      <span className="font-bold text-pink-700">{formatILS(Number(form.dubbingTrailerFee) || 200)}</span>
                     </div>
                   </div>
                   <Field label="הערה">
@@ -2640,7 +2900,8 @@ export default function IncomePage() {
                   ? roundUpQuarter(timeDiffHours(newSess.dubbingStart, newSess.dubbingEnd))
                   : 0
                 const h = newSess.dubbingHours !== '' ? Number(newSess.dubbingHours) : autoH
-                const computed = Math.round(h * 166)
+                const filmRate = Number(form.dubbingFilmHourRate) || 166
+                const computed = Math.round(h * filmRate)
                 const finalAmt = newSess.manualMode ? (Number(newSess.manualAmount) || 0) : computed
                 const canAdd = newSess.manualMode ? finalAmt > 0 : h > 0
                 return (
@@ -2679,7 +2940,7 @@ export default function IncomePage() {
                     {!newSess.manualMode && h > 0 && (
                       <div className="bg-pink-100 rounded-xl p-3 space-y-1">
                         <div className="flex justify-between text-xs">
-                          <span className="text-gray-500">{h} שעות × ₪166</span>
+                          <span className="text-gray-500">{h} שעות × ₪{filmRate}</span>
                           <span className="font-bold text-pink-700">{formatILS(computed)}</span>
                         </div>
                         <div className="flex justify-between text-sm border-t border-pink-300 pt-1 mt-1">
@@ -2979,8 +3240,81 @@ export default function IncomePage() {
         />
       )}
 
+      {/* ── מסך אישור אחרי סריקת חוזה: כל תנאי שנקרא, מאיפה הוא, והציטוט — לפני שמשהו נכנס לטופס ── */}
+      {scanReview && (() => {
+        const review = buildScanReview(scanReview.result, scanReview.projectType, form, { hasSessions: (form.sessions || []).length > 0 })
+        const BADGES = {
+          contract: ['מהחוזה', 'bg-green-100 text-green-700'],
+          default:  ['ברירת מחדל שח״ם', 'bg-gray-100 text-gray-500'],
+          inferred: ['הוסק', 'bg-amber-100 text-amber-700'],
+        }
+        return (
+          <Backdrop
+            className="fixed inset-0 z-[80] flex items-end justify-center bg-black bg-opacity-40"
+            style={{ animation: 'modalBackdropIn 0.2s ease-out' }}
+            onClose={() => setScanReview(null)}
+          >
+            <div className="relative bg-white rounded-t-2xl w-full shadow-xl p-5 space-y-3 max-h-[88vh] overflow-y-auto scroll-right" style={{ animation: 'modalSlideUp 0.35s cubic-bezier(.22,1,.36,1)' }}>
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <h3 className="font-bold text-gray-800">בדיקת החוזה לפני מילוי</h3>
+                  <p className="text-[11px] text-gray-400 truncate">{scanReview.fileName}</p>
+                </div>
+                <button onClick={() => setScanReview(null)} className="text-gray-400 text-xl shrink-0">×</button>
+              </div>
+              <p className="text-xs text-gray-500">הטופס עדיין לא השתנה. בדוק כל תנאי מול החוזה — רק אחרי האישור הם נכנסים לטופס. החוזה עצמו כבר מצורף לפרויקט.</p>
+
+              <div className="divide-y divide-gray-100 rounded-xl border border-gray-100 overflow-hidden">
+                {review.rows.map(r => {
+                  const [badgeText, badgeCls] = BADGES[r.source] || BADGES.contract
+                  return (
+                    <div key={r.key} className="px-3 py-2 bg-white space-y-0.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs text-gray-500">{r.label}</span>
+                        <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full shrink-0 ${badgeCls}`}>{badgeText}</span>
+                      </div>
+                      <p className="text-sm font-bold text-gray-800 break-words whitespace-pre-line">{r.value}</p>
+                      {r.note && <p className="text-[11px] text-amber-600">{r.note}</p>}
+                      {r.quote && <p className="text-[11px] text-gray-400 italic leading-snug">״{r.quote}״</p>}
+                    </div>
+                  )
+                })}
+              </div>
+
+              {review.warnings.map((w, i) => (
+                <p key={i} className="text-[11px] text-amber-700 bg-amber-50 rounded-lg px-2.5 py-1.5 leading-snug">⚠️ {w}</p>
+              ))}
+
+              {review.samples.length > 0 && (
+                <div className="bg-indigo-50 rounded-xl px-3 py-2 space-y-1">
+                  <p className="text-xs font-semibold text-indigo-700">דוגמאות חישוב לפי התנאים האלה</p>
+                  {review.samples.map(sm => (
+                    <div key={sm.hours} className="flex justify-between text-xs text-gray-600">
+                      <span>יום של {sm.hours} שעות</span>
+                      <span className="font-bold text-gray-800">{formatILS(sm.total, { maximumFractionDigits: 2 })}</span>
+                    </div>
+                  ))}
+                  <p className="text-[10px] text-gray-400">אם הסכומים לא תואמים למה שהחוזה קובע — בטל ותקן ידנית.</p>
+                </div>
+              )}
+
+              <button onClick={confirmScanReview} className="w-full bg-green-600 text-white font-bold py-3 rounded-xl">✓ אשר ומלא את הטופס</button>
+              <button onClick={() => setScanReview(null)} className="w-full bg-gray-100 text-gray-600 text-sm font-semibold py-2.5 rounded-xl">ביטול — לא למלא (החוזה נשאר מצורף)</button>
+            </div>
+          </Backdrop>
+        )
+      })()}
+
       {/* ── Receive: account picker ── */}
-      {receiveModal && (
+      {receiveModal && (() => {
+        // מה שיזוכה בפועל = יתרת הפרויקט שעוד לא התקבלה (אחרי תשלומים חלקיים/פעימות) × עמלה × מע״מ
+        const rItem       = futureIncome.find(f => f.id === receiveModal.item.id) || receiveModal.item
+        const rTotal      = rItem.amount || 0
+        const rRemaining  = incomeRemainingBase(rItem)
+        const rPaid       = Math.max(0, Math.round((rTotal - rRemaining) * 100) / 100)
+        const rToBank     = baseToBank(rItem, rRemaining)
+        const rNothingToCredit = !(rToBank > 0)
+        return (
         <Backdrop
           className="fixed inset-0 z-[60] flex items-end justify-center bg-black bg-opacity-30"
           style={{ animation: 'modalBackdropIn 0.2s ease-out' }}
@@ -2991,7 +3325,16 @@ export default function IncomePage() {
               <h3 className="font-bold text-gray-800">התקבל — {receiveModal.item.name}</h3>
               <button onClick={() => setReceiveModal(null)} className="text-gray-400 text-xl">×</button>
             </div>
-            <p className="text-2xl font-bold text-green-600 text-center">{formatILS(receiveModal.item.amount)}</p>
+            <div className="text-center space-y-1">
+              <p className="text-2xl font-bold text-green-600">{formatILS(rToBank)}</p>
+              <p className="text-[11px] text-gray-400">{rNothingToCredit ? 'אין יתרה לזיכוי' : 'יזוכה בחשבון'}</p>
+              {rPaid > 0 && (
+                <p className="text-xs text-gray-500">כבר התקבל {formatILS(rPaid)} מתוך {formatILS(rTotal)} — יתרה {formatILS(rRemaining)}</p>
+              )}
+              {rToBank > 0 && rItem.currency !== 'USD' && (rItem.agentCommission || rItem.addVat) && (
+                <p className="text-xs text-orange-500 font-semibold">אחרי {rItem.agentCommission ? 'עמלת סוכן' : ''}{rItem.agentCommission && rItem.addVat ? ' ו' : ''}{rItem.addVat ? 'מע״מ' : ''} — מסכום בסיס {formatILS(rRemaining)}</p>
+              )}
+            </div>
             <div>
               <p className="text-xs text-gray-500 mb-2">לאיזה חשבון לזכות?</p>
               <div className="space-y-2 max-h-48 overflow-y-auto scroll-right">
@@ -3009,14 +3352,15 @@ export default function IncomePage() {
             </div>
             <button
               onClick={confirmReceive}
-              disabled={!receiveAccId}
+              disabled={!receiveAccId && !rNothingToCredit}
               className="w-full bg-green-600 disabled:opacity-40 text-white font-bold py-3 rounded-xl"
             >
-              ✓ אישור — זכה את החשבון
+              {rNothingToCredit ? '✓ אישור — סמן כהתקבל (בלי זיכוי נוסף)' : '✓ אישור — זכה את החשבון'}
             </button>
           </div>
         </Backdrop>
-      )}
+        )
+      })()}
 
       {/* ── Work log modal ── */}
       {workModal && workItem && (
@@ -3117,6 +3461,307 @@ export default function IncomePage() {
   )
 }
 
+// ── שורת הוספת פעימות (זהה ל-actor-base) ──
+// כפתור מקווקו שמתרחב: ללא פעימות → "כמה פעימות?" + צור; עם פעימות → סכום + תאריך + הוסף.
+function PulseAddRow({ projectAmount, pulses, onBulkUpdate }) {
+  const [amount, setAmount] = useState('')
+  const [dueDate, setDueDate] = useState('')
+  const [count, setCount] = useState('')
+  const [open, setOpen] = useState(false)
+  const hasExisting = (pulses || []).length > 0
+
+  const handleAdd = () => {
+    if (!hasExisting) {
+      const n = parseInt(count) || 0
+      if (n < 1 || !projectAmount) return
+      const base = Math.floor(projectAmount / n)
+      const built = Array.from({ length: n }, (_, i) => ({
+        id: 'scp' + (Date.now() + i),
+        amount: i === n - 1 ? projectAmount - base * (n - 1) : base,
+        dueDate: '',
+      }))
+      onBulkUpdate(built); setCount('')
+    } else {
+      if (!amount) return
+      const newAmount = Number(amount)
+      const newPulse = { id: 'scp' + Date.now(), amount: newAmount, dueDate: dueDate || '' }
+      const existing = pulses || []
+      const existingPending = existing.filter(p => !p.receivedAt)
+      const receivedTotal = existing.filter(p => p.receivedAt).reduce((s, p) => s + (p.amount || 0), 0)
+      const remaining = Math.max(0, projectAmount - receivedTotal - newAmount)
+      let rebalanced = existing
+      if (existingPending.length > 0) {
+        const base = Math.floor(remaining / existingPending.length)
+        let idx = 0
+        rebalanced = existing.map(p => {
+          if (p.receivedAt) return p
+          const isLast = idx === existingPending.length - 1
+          const amt = isLast ? remaining - base * (existingPending.length - 1) : base
+          idx++
+          return { ...p, amount: amt }
+        })
+      }
+      onBulkUpdate([...rebalanced, newPulse]); setAmount(''); setDueDate('')
+    }
+    setOpen(false)
+  }
+
+  if (!open) {
+    return (
+      <button type="button" onClick={() => setOpen(true)} className="w-full border-2 border-dashed border-blue-200 text-blue-500 text-xs font-semibold py-2 rounded-xl hover:bg-blue-50 transition-colors">
+        {hasExisting ? 'הוסף פעימה לתשלום +' : 'מספר פעימות תשלום +'}
+      </button>
+    )
+  }
+
+  if (!hasExisting) {
+    const n = parseInt(count) || 0
+    const perPulse = n > 0 && projectAmount ? Math.floor(projectAmount / n) : null
+    return (
+      <div className="flex flex-col gap-1.5">
+        <div className="flex items-center gap-2">
+          <input type="number" min="1" value={count} onChange={e => setCount(e.target.value)}
+            placeholder="כמה פעימות?" autoFocus
+            className="w-32 border-2 border-gray-200 rounded-xl px-2 py-1.5 text-xs bg-gray-50 focus:outline-none focus:border-blue-400 text-center"
+            onKeyDown={e => e.key === 'Enter' && handleAdd()}
+          />
+          <button type="button" onClick={handleAdd} disabled={n < 1 || !projectAmount} className="text-xs font-bold px-3 py-1.5 bg-blue-600 text-white rounded-xl disabled:opacity-40">צור</button>
+          <button type="button" onClick={() => { setCount(''); setOpen(false) }} className="text-xs text-gray-400 px-1">ביטול</button>
+        </div>
+        {perPulse != null && (
+          <p className="text-[10px] text-blue-500 text-right pr-1">{n} פעימות × {formatILS(perPulse)} לפעימה</p>
+        )}
+      </div>
+    )
+  }
+
+  return (
+    <div className="flex items-center gap-2">
+      <input type="number" value={amount} onChange={e => setAmount(e.target.value)}
+        placeholder="סכום ₪" autoFocus
+        className="w-24 border-2 border-gray-200 rounded-xl px-2 py-1.5 text-xs bg-gray-50 focus:outline-none focus:border-blue-400"
+        onKeyDown={e => e.key === 'Enter' && handleAdd()}
+      />
+      <div className="flex-1">
+        <input type="date" value={dueDate} onChange={e => setDueDate(e.target.value)}
+          className={`w-full border-2 border-gray-200 rounded-xl px-2 py-1.5 text-xs bg-gray-50 ${dueDate ? 'text-gray-800' : 'text-gray-400'}`} />
+      </div>
+      <button type="button" onClick={handleAdd} disabled={!amount} className="text-xs font-bold px-3 py-1.5 bg-blue-600 text-white rounded-xl disabled:opacity-40">הוסף</button>
+      <button type="button" onClick={() => { setAmount(''); setDueDate(''); setOpen(false) }} className="text-xs text-gray-400 px-1">ביטול</button>
+    </div>
+  )
+}
+
+// ── תשלומים מתוכננים / פעימות ──────────────────────────────────────────
+// לוח התשלומים הצפויים של פרויקט (פעימות). עובד גם ביצירה (form) וגם בעריכה.
+// סימון פעימה כ"התקבלה" (רק בעריכה) מזכה חשבון בנק ויוצר תשלום ב-payments[].
+function ScheduledPaymentsSection({ isEdit, itemId, item, pulses, totalAmount, directPaymentsTotal = 0, onSetPulses, onViewFile }) {
+  const { accounts, markScheduledPaymentReceived, unmarkScheduledPaymentReceived } = useStore()
+
+  const isUSD = item?.currency === 'USD'
+  const pickAccounts = isUSD
+    ? accounts.filter(a => a.currency === 'USD' || a.usdBalance > 0)
+    : accounts.filter(a => isIlsAccount(a))
+
+  const today = new Date().toISOString().slice(0, 10)
+  const toBank = (base) => {
+    if (isUSD) return Number(base) || 0
+    const c = item?.agentCommission ? 0.85 : 1
+    const v = item?.addVat ? 1.18 : 1
+    return Math.round((Number(base) || 0) * c * v * 100) / 100
+  }
+
+  const [editingId,    setEditingId]    = useState(null)
+  const [editAmount,   setEditAmount]   = useState('')
+  const [editDue,      setEditDue]      = useState('')
+  const [confirmDelId, setConfirmDelId] = useState(null)
+  const [receivePulse, setReceivePulse] = useState(null)
+  const [receiveAccId, setReceiveAccId] = useState('')
+  const [invoicePulseId, setInvoicePulseId] = useState(null)
+  const invoiceInputRef = useRef(null)
+
+  const sorted = [...pulses].sort((a, b) => {
+    if (!a.dueDate && !b.dueDate) return 0
+    if (!a.dueDate) return 1
+    if (!b.dueDate) return -1
+    return a.dueDate.localeCompare(b.dueDate)
+  })
+
+  // ── פעולות (כולן דרך onSetPulses — מנותב ל-form או ל-store לפי מצב) ──
+  const saveEdit = (p) => {
+    onSetPulses(pulses.map(x => x.id !== p.id ? x : { ...x, amount: Number(editAmount) || 0, dueDate: editDue || '' }))
+    setEditingId(null)
+  }
+  // מחיקה + איזון-מחדש של הפעימות הממתינות לכיסוי הסכום
+  const deleteRebalance = (id) => {
+    const remaining = pulses.filter(p => p.id !== id)
+    const pending = remaining.filter(p => !p.receivedAt)
+    if (pending.length === 0) { onSetPulses(remaining); setConfirmDelId(null); return }
+    const receivedTotal = remaining.filter(p => p.receivedAt).reduce((s, p) => s + (p.amount || 0), 0)
+    const toDistribute = Math.max(0, (Number(totalAmount) || 0) - receivedTotal)
+    const base = Math.floor((toDistribute / pending.length) * 100) / 100
+    let idx = 0
+    onSetPulses(remaining.map(p => {
+      if (p.receivedAt) return p
+      const isLast = idx === pending.length - 1
+      const amt = isLast ? Math.round((toDistribute - base * (pending.length - 1)) * 100) / 100 : base
+      idx++
+      return { ...p, amount: amt }
+    }))
+    setConfirmDelId(null)
+  }
+  const setInvoice = (pulseId, invoiceFile, invoiceFileName) =>
+    onSetPulses(pulses.map(p => p.id !== pulseId ? p : { ...p, invoiceFile, invoiceFileName }))
+
+  const handleInvoiceFile = (e) => {
+    const file = e.target.files?.[0]
+    if (!file || !invoicePulseId) return
+    const reader = new FileReader()
+    reader.onload = ev => { setInvoice(invoicePulseId, ev.target.result, file.name); setInvoicePulseId(null) }
+    reader.readAsDataURL(file)
+    e.target.value = ''
+  }
+  const onInvoiceClick = (p) => {
+    if (p.invoiceFile) { onViewFile?.({ file: p.invoiceFile, fileName: p.invoiceFileName }); return }
+    setInvoicePulseId(p.id)
+    setTimeout(() => invoiceInputRef.current?.click(), 0)
+  }
+  const confirmReceive = () => {
+    if (!receivePulse || !receiveAccId || !isEdit) return
+    markScheduledPaymentReceived(itemId, receivePulse.id, receiveAccId)
+    setReceivePulse(null); setReceiveAccId('')
+  }
+
+  // ── חישוב כיסוי (פעימות + תשלומים ישירים מול סכום הפרויקט) ──
+  const scheduledTotal = pulses.reduce((s, p) => s + (p.amount || 0), 0)
+  const projectTotal   = Number(totalAmount) || 0
+  const totalCovered   = scheduledTotal + directPaymentsTotal
+  const diff           = projectTotal - totalCovered
+  const isMatch        = Math.abs(diff) < 1
+  const hasDirect      = directPaymentsTotal > 0
+  const receivedCount  = pulses.filter(p => p.receivedAt).length
+
+  return (
+    <div className="space-y-2 border-t border-gray-100 pt-3 mt-3">
+      <div className="flex items-center justify-between">
+        <p className="text-xs font-semibold text-gray-500">פעימות תשלום מתוכננות</p>
+        {pulses.length > 0 && <span className="text-[11px] text-gray-400">{receivedCount}/{pulses.length} התקבלו</span>}
+      </div>
+
+      {pulses.length > 0 && (
+        <>
+          <div className="space-y-1">
+            {sorted.map((sp, idx) => {
+              const isReceived = !!sp.receivedAt
+              const overdue = !isReceived && sp.dueDate && sp.dueDate < today
+              if (editingId === sp.id) {
+                return (
+                  <div key={sp.id} className="flex items-center gap-2 rounded-xl px-3 py-1.5 bg-amber-50 border border-amber-200">
+                    <input type="number" value={editAmount} onChange={e => setEditAmount(e.target.value)} placeholder="סכום"
+                      className="w-20 border border-gray-300 rounded-lg px-2 py-1 text-xs bg-white focus:outline-none focus:border-blue-400" />
+                    <input type="date" value={editDue} onChange={e => setEditDue(e.target.value)}
+                      className="flex-1 border border-gray-300 rounded-lg px-2 py-1 text-xs bg-white" />
+                    <button type="button" onClick={() => saveEdit(sp)} className="text-[10px] font-bold px-2 py-1 bg-blue-600 text-white rounded-lg">שמור</button>
+                    <button type="button" onClick={() => setEditingId(null)} className="text-[10px] text-gray-400 px-1">ביטול</button>
+                  </div>
+                )
+              }
+              return (
+                <div key={sp.id} className={`flex items-center gap-1 sm:gap-2 rounded-xl px-2 sm:px-3 py-1.5 text-xs ${isReceived ? 'bg-green-50' : overdue ? 'bg-red-50' : 'bg-blue-50'}`}>
+                  <span className={`text-base leading-none ${isReceived ? 'text-green-500' : 'text-gray-300'}`}>{isReceived ? '✓' : '○'}</span>
+                  <span className="text-gray-400 shrink-0">פעימה {idx + 1}</span>
+                  <span className={`font-semibold ${isReceived ? 'text-green-700' : overdue ? 'text-red-700' : 'text-blue-700'}`}>{formatILS(sp.amount)}</span>
+                  <span className="text-gray-400 text-[10px] flex-1 truncate text-left" dir="ltr">
+                    {isReceived
+                      ? `התקבל ${(sp.receivedAt || '').split('-').reverse().join('/')}`
+                      : sp.dueDate ? (sp.dueDate.split('-').reverse().join('/') + (overdue ? ' · באיחור' : '')) : 'ללא תאריך'}
+                  </span>
+                  {/* חשבונית */}
+                  <button type="button" title={sp.invoiceFile ? 'צפה בחשבונית' : 'העלה חשבונית'} onClick={() => onInvoiceClick(sp)}
+                    className={`w-5 h-5 sm:w-6 sm:h-6 flex items-center justify-center rounded-full text-xs sm:text-sm shrink-0 ${sp.invoiceFile ? 'bg-green-500 text-white active:bg-green-600' : 'bg-gray-100 text-gray-300 active:bg-gray-200'}`}>🧾</button>
+                  {!isReceived && (
+                    <button type="button" onClick={() => { setEditingId(sp.id); setEditAmount(String(sp.amount ?? '')); setEditDue(sp.dueDate || '') }}
+                      className="w-5 h-5 sm:w-6 sm:h-6 flex items-center justify-center text-xs sm:text-sm rounded-full text-gray-400 bg-gray-100 active:bg-gray-200 shrink-0">✏️</button>
+                  )}
+                  {/* קבלה — רק בעריכה (זיכוי חשבון). ביצירה אין כסף עדיין */}
+                  {isReceived ? (
+                    isEdit && <button type="button" onClick={() => unmarkScheduledPaymentReceived(itemId, sp.id)}
+                      className="text-[10px] font-bold px-2 py-1 bg-gray-100 text-gray-500 rounded-lg active:bg-gray-200 shrink-0">בטל</button>
+                  ) : (
+                    isEdit && <button type="button" title="סמן כהתקבל" onClick={() => { setReceivePulse(sp); setReceiveAccId('') }}
+                      className="text-[10px] font-bold px-2 py-1 bg-green-100 text-green-700 rounded-lg active:bg-green-200 shrink-0">
+                      <span className="sm:hidden">✓</span><span className="hidden sm:inline">✓ קבל</span>
+                    </button>
+                  )}
+                  {/* מחיקה */}
+                  {!isReceived && (
+                    confirmDelId === sp.id
+                      ? <div className="flex items-center gap-1 shrink-0">
+                          <span className="text-[10px] text-red-500 font-medium">למחוק?</span>
+                          <button type="button" onClick={() => deleteRebalance(sp.id)} className="text-[10px] font-bold px-2 py-0.5 bg-red-500 text-white rounded-lg active:bg-red-600">כן</button>
+                          <button type="button" onClick={() => setConfirmDelId(null)} className="text-[10px] px-2 py-0.5 bg-gray-100 text-gray-500 rounded-lg active:bg-gray-200">לא</button>
+                        </div>
+                      : <button type="button" onClick={() => setConfirmDelId(sp.id)} className="w-5 h-5 sm:w-6 sm:h-6 flex items-center justify-center text-xs sm:text-sm font-bold rounded-full text-red-400 bg-red-50 active:bg-red-200 shrink-0">✕</button>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+
+          {/* כיסוי */}
+          <div className={`rounded-xl px-3 py-2 text-xs flex items-center justify-between gap-2 ${isMatch ? 'bg-green-50' : 'bg-orange-50'}`}>
+            <span className={`flex-1 leading-tight font-semibold ${isMatch ? 'text-green-700' : 'text-orange-700'}`}>
+              {isMatch
+                ? (hasDirect ? '✓ פעימות + תשלום ישיר מכסים את הסכום המלא' : '✓ הפעימות מכסות את הסכום המלא')
+                : `חסר ${formatILS(Math.abs(diff))} לכיסוי הסכום הכולל`}
+            </span>
+            <span dir="ltr" className={`shrink-0 whitespace-nowrap text-left font-bold ${isMatch ? 'text-green-700' : 'text-orange-600'}`}>
+              {formatILS(totalCovered)} / {formatILS(projectTotal)}
+            </span>
+          </div>
+        </>
+      )}
+
+      <PulseAddRow projectAmount={projectTotal} pulses={pulses} onBulkUpdate={onSetPulses} />
+
+      <input ref={invoiceInputRef} type="file" accept="image/*,application/pdf" className="hidden" onChange={handleInvoiceFile} />
+
+      {receivePulse && (
+        <Backdrop
+          className="fixed inset-0 z-[70] flex items-end justify-center bg-black bg-opacity-30"
+          style={{ animation: 'modalBackdropIn 0.2s ease-out' }}
+          onClose={() => setReceivePulse(null)}
+        >
+          <div className="relative bg-white rounded-t-2xl w-full shadow-xl p-5 space-y-4" style={{ animation: 'modalSlideUp 0.35s cubic-bezier(.22,1,.36,1)' }}>
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-gray-800">קבלת פעימה</h3>
+              <button onClick={() => setReceivePulse(null)} className="text-gray-400 text-xl">×</button>
+            </div>
+            <p className="text-2xl font-bold text-green-600 text-center">{formatILS(toBank(receivePulse.amount))}</p>
+            {Math.abs(toBank(receivePulse.amount) - (Number(receivePulse.amount) || 0)) > 0.5 && (
+              <p className="text-[11px] text-gray-400 text-center -mt-2">בסיס {formatILS(receivePulse.amount)} · אחרי עמלת סוכן/מע״מ</p>
+            )}
+            <div>
+              <p className="text-xs text-gray-500 mb-2">לאיזה חשבון לזכות?</p>
+              <div className="space-y-2 max-h-48 overflow-y-auto scroll-right">
+                {pickAccounts.map(a => (
+                  <button key={a.id} onClick={() => setReceiveAccId(a.id)}
+                    className={`w-full text-right px-4 py-2.5 rounded-xl text-sm font-medium transition-colors ${receiveAccId === a.id ? 'bg-green-500 text-white' : 'bg-gray-100 text-gray-700'}`}>
+                    {a.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <button onClick={confirmReceive} disabled={!receiveAccId} className="w-full bg-green-600 disabled:opacity-40 text-white font-bold py-3 rounded-xl">
+              ✓ אישור — זכה את החשבון
+            </button>
+          </div>
+        </Backdrop>
+      )}
+    </div>
+  )
+}
+
 function IncomeCard({ item, onEdit, onReceive, onUndo, onWorkLog, onClose, onReopen }) {
   const days = daysUntil(item.expectedDate)
   const { label, color } = urgencyLabel(days)
@@ -3177,6 +3822,17 @@ function IncomeCard({ item, onEdit, onReceive, onUndo, onWorkLog, onClose, onReo
             {item.owner === 'yael' && !hasGradient && (
               <span className="text-xs bg-pink-100 text-pink-600 px-2 py-0.5 rounded-full font-semibold">יעל</span>
             )}
+            {!isReceived && (item.scheduledPayments || []).length > 0 && (() => {
+              const sp = item.scheduledPayments
+              const recv = sp.filter(p => p.receivedAt).length
+              const todayStr = new Date().toISOString().slice(0, 10)
+              const overdue = sp.some(p => !p.receivedAt && p.dueDate && p.dueDate < todayStr)
+              return (
+                <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${hasGradient ? 'bg-white bg-opacity-20 text-white' : overdue ? 'bg-red-100 text-red-600' : 'bg-blue-100 text-blue-700'}`}>
+                  {overdue ? '⚠️ ' : '💳 '}{recv}/{sp.length} תשלומים
+                </span>
+              )
+            })()}
           </div>
           {item.projectType === 'commercial' && (item.commercialClient || item.commercialShootDaysContract) && (() => {
             const shootDays = (item.sessions || []).filter(s => s.type === 'צילום').length
@@ -3219,8 +3875,9 @@ function IncomeCard({ item, onEdit, onReceive, onUndo, onWorkLog, onClose, onReo
                 </>
               )
             })()}
-            {(item.amount || 0) > 0 && (item.agentCommission || item.addVat) && (() => {
-              const base = Number(item.amount) || 0
+            {(item.amount || 0) > 0 && (item.agentCommission || item.addVat) && (isReceived || incomeRemainingBase(item) > 0) && (() => {
+              // לפי היתרה שנותרה לקבל (כמו הסכום הראשי בכרטיס) — ולא לפי הסכום הכולל; פריט שהתקבל — הסכום המלא
+              const base = isReceived ? (Number(item.amount) || 0) : incomeRemainingBase(item)
               const afterAgent = item.agentCommission ? base * 0.85 : base
               const afterVat = item.addVat ? afterAgent * 1.18 : null
               return (

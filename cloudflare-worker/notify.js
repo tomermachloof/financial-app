@@ -11,6 +11,18 @@ import { buildPushPayload } from '@block65/webcrypto-web-push'
 
 const APP_URL = 'https://tomermachloof.github.io/financial-app/'
 
+// ── הגנה על /analyze ──
+// מקורות מותרים: האתר עצמו + פיתוח מקומי. אפשר להוסיף עוד דרך משתנה הסביבה ALLOWED_ORIGINS (מופרד בפסיקים).
+const ANALYZE_ALLOWED_ORIGINS = ['https://tomermachloof.github.io']
+const MAX_ANALYZE_BYTES = 20 * 1024 * 1024   // base64 של קובץ עד ~14MB
+function isAllowedOrigin(origin, env) {
+  if (!origin) return true   // לא דפדפן (כלי/סקריפט) — אין Origin; ראה הערה ב-/analyze
+  if (ANALYZE_ALLOWED_ORIGINS.includes(origin)) return true
+  if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) return true
+  const extra = String((env && env.ALLOWED_ORIGINS) || '').split(',').map(x => x.trim()).filter(Boolean)
+  return extra.includes(origin)
+}
+
 // Check whether the current UTC time corresponds to 07:00 in Asia/Jerusalem
 function isIsraelSevenAM() {
   const hour = new Intl.DateTimeFormat('en-GB', {
@@ -54,13 +66,33 @@ export default {
     }
 
     // ── ניתוח חוזה / מסמך עם Claude ──
+    // כל קריאה כאן עולה כסף (Anthropic), והכתובת חשופה בקוד הציבורי של האתר — לכן מגבילים:
+    //  1. מקור (Origin): דפדפן מאתר אחר (שאינו האפליקציה / localhost) נחסם. בקשות שאינן מדפדפן (ללא Origin)
+    //     אי אפשר לחסום בלי סוד — לכן זו הפחתת סיכון ולא חסימה מלאה; הגנה מלאה = הגבלת קצב ב-Cloudflare + תקרת הוצאה.
+    //  2. גודל: קובץ ענק נדחה.
+    //  3. הגבלת קצב: אם הוגדר binding בשם ANALYZE_LIMITER (ראה wrangler.toml) — נאכף לפי כתובת IP.
     if (url.pathname === '/analyze' && request.method === 'POST') {
+      const origin = request.headers.get('Origin')
+      if (!isAllowedOrigin(origin, env)) {
+        return new Response(JSON.stringify({ error: 'forbidden origin' }), { status: 403, headers: { ...cors, 'Content-Type': 'application/json' } })
+      }
+      const analyzeCors = origin ? { ...cors, 'Access-Control-Allow-Origin': origin, Vary: 'Origin' } : cors
+      const declaredLen = Number(request.headers.get('content-length') || 0)
+      if (declaredLen > MAX_ANALYZE_BYTES) {
+        return new Response(JSON.stringify({ error: 'הקובץ גדול מדי לניתוח' }), { status: 413, headers: { ...analyzeCors, 'Content-Type': 'application/json' } })
+      }
+      if (env.ANALYZE_LIMITER) {
+        try {
+          const { success } = await env.ANALYZE_LIMITER.limit({ key: request.headers.get('CF-Connecting-IP') || 'unknown' })
+          if (!success) return new Response(JSON.stringify({ error: 'יותר מדי בקשות — נסה שוב בעוד דקה' }), { status: 429, headers: { ...analyzeCors, 'Content-Type': 'application/json' } })
+        } catch {}
+      }
       try {
         const body = await request.json()
         const result = await analyzeDocument(body, env)
-        return new Response(JSON.stringify(result), { headers: { ...cors, 'Content-Type': 'application/json' } })
+        return new Response(JSON.stringify(result), { headers: { ...analyzeCors, 'Content-Type': 'application/json' } })
       } catch (err) {
-        return new Response(JSON.stringify({ error: err.message }), { status: 500, headers: { ...cors, 'Content-Type': 'application/json' } })
+        return new Response(JSON.stringify({ error: err.message }), { status: 500, headers: { ...analyzeCors, 'Content-Type': 'application/json' } })
       }
     }
 
@@ -623,71 +655,204 @@ const PROMPTS = {
 }
 אם שדה לא נמצא — החזר null. paymentSchedule הוא מערך של כל התשלומים מהלוח.`,
 
-  film: `אתה מנתח חוזה עבודה בתחום הקולנוע / טלוויזיה. החזר JSON בלבד (ללא טקסט נוסף) עם השדות הבאים:
-{
-  "name": "שם הפרויקט / הסדרה / הסרט",
-  "amount": 0,
-  "photoDayRate": 0,
-  "rehearsalPct12": 15,
-  "rehearsalPct3plus": 30,
-  "overtimeTiers": [{ "fromHour": 11, "pct": 125 }, { "fromHour": 13, "pct": 150 }],
-  "agentCommission": false,
-  "addVat": false,
-  "expectedDate": "YYYY-MM-DD או null",
-  "notes": "פרטים נוספים מהחוזה"
-}
-הסבר:
-- photoDayRate = תעריף ליום צילום
-- rehearsalPct12 = אחוז מתעריף יום צילום לשעת חזרה/מדידה (שעות 1-2)
-- rehearsalPct3plus = אחוז לשעה 3+
-- overtimeTiers = מדרגות שעות נוספות: fromHour = מאיזו שעה, pct = אחוז מהבסיס
-- agentCommission = true אם יש עמלת סוכן
-- addVat = true אם מוזכר מע״מ
-אם שדה לא נמצא — החזר null.`,
+  film: `אתה מנתח חוזה עבודה של שחקן/ית בתחום הקולנוע / הטלוויזיה בישראל. החזר JSON בלבד (ללא טקסט נוסף, ללא הסברים).
 
-  theater: `אתה מנתח חוזה עבודה בתחום התיאטרון. החזר JSON בלבד (ללא טקסט נוסף) עם השדות הבאים:
-{
-  "name": "שם ההפקה / ההצגה",
-  "amount": 0,
-  "theaterShowPrice": 0,
-  "theaterMonthlyRehearsal": 0,
-  "theaterRehearsalTotal": 0,
-  "theaterPostRehearsal": 0,
-  "agentCommission": false,
-  "addVat": false,
-  "expectedDate": "YYYY-MM-DD או null",
-  "notes": "פרטים נוספים מהחוזה"
-}
-הסבר:
-- theaterShowPrice = מחיר להצגה בודדת
-- theaterMonthlyRehearsal = סכום חודשי לתקופת חזרות (לפני עלייה)
-- theaterRehearsalTotal = סכום כולל לכל תקופת החזרות (אם מוזכר)
-- theaterPostRehearsal = מחיר חזרה בודדת (אחרי עלייה)
-אם שדה לא נמצא — החזר null.`,
+חוק ברזל: החזר ערך לשדה רק אם הוא כתוב במפורש בחוזה. אם לא כתוב — החזר null. לעולם אל תנחש, אל תשלים מידע מהידע הכללי שלך ואל תעתיק ערכי דוגמה. null עדיף על ערך לא בטוח.
 
-  commercial: `אתה מנתח חוזה עבודה מסחרי / קמפיין. החזר JSON בלבד (ללא טקסט נוסף) עם השדות הבאים:
+כללי ברירת המחדל (שח"ם) — המערכת כבר מכירה אותם, ולכן אל תחזיר אותם אלא אם החוזה קובע אחרת במפורש:
+• יום צילום = 10 שעות עבודה. שעות נוספות: שעות 11–12 ב-125%, שעות 13–14 ב-150%, מהשעה ה-15 ב-200%.
+• ערך שעה נוספת = תעריף יום הצילום ÷ מספר שעות היום.
+• חזרה/מדידה: 15% מתעריף היום לכל בלוק של עד שעתיים; חזרה בודדת בפרויקט: 30%.
+
+מבנה התשובה (כל השדות חובה; null כשלא כתוב בחוזה):
 {
-  "name": "שם הפרויקט / הקמפיין",
-  "amount": 0,
-  "commercialClient": "שם הלקוח / המותג",
-  "commercialPlatformList": ["מערך הפלטפורמות שבהן יפורסם התוכן"],
-  "commercialShootDaysContract": 0,
-  "agentCommission": false,
-  "addVat": false,
-  "expectedDate": "YYYY-MM-DD או null",
-  "notes": "פרטים נוספים מהחוזה"
+  "name": null,
+  "amount": null,
+  "photoDayRate": null,
+  "baseShootHours": null,
+  "overtimeHourlyRate": null,
+  "overtimeTiers": null,
+  "rehearsalPct12": null,
+  "rehearsalPct3plus": null,
+  "scheduledPayments": [],
+  "plannedShootDates": [],
+  "agentCommission": null,
+  "addVat": null,
+  "expectedDate": null,
+  "notes": null,
+  "citations": {}
+}
+
+הסבר השדות:
+- name = שם הפרויקט / הסדרה / הסרט.
+- amount = הסכום הכולל של החוזה בשקלים, רק אם החוזה קובע סכום כולל. אם החוזה קובע רק תעריף ליום — null.
+- photoDayRate = תעריף ליום צילום אחד בשקלים (לפני מע"מ).
+- baseShootHours = כמה שעות עבודה כלול בתעריף יום צילום אחד לפי החוזה (למשל "יום צילום של עד 12 שעות" → 12). מספר בלבד. אם החוזה לא מציין כמה שעות בתעריף היום — null (ואז חל ברירת המחדל: 10).
+- overtimeHourlyRate = ערך שעה נוספת בשקלים, רק אם החוזה קובע סכום קבוע לשעה נוספת. אחרת null.
+- overtimeTiers = מדרגות שעות נוספות — רק אם החוזה קובע מדרגות שונות מברירת המחדל של שח"ם (ביחס לשעות היום של החוזה). מערך של { "fromHour": מספר, "pct": מספר }. fromHour = מספר השעה ביום העבודה שממנה חל האחוז (השעה ה-13 = 13), pct = האחוז מערך שעה (125 = 125%). אם החוזה מנסח יחסית ("שעתיים ראשונות מעבר ל-12 שעות — 125%") המר למספרי שעות מוחלטים לפי baseShootHours. אם המדרגות זהות לשח"ם או לא מצוינות — null.
+- rehearsalPct12 / rehearsalPct3plus = אחוזי חזרה/מדידה (15 / 30 בשח"ם) — רק אם החוזה קובע אחרת. אחרת null.
+- scheduledPayments = לוח תשלומים (פעימות) אם מצוין בחוזה: [{ "amount": מספר, "dueDate": "YYYY-MM-DD או null" }]. אם לא מצוין — [].
+- plannedShootDates = ימי צילום/עבודה מתוכננים אם מצוינים בחוזה: [{ "date": "YYYY-MM-DD", "startTime": "HH:MM או null", "endTime": "HH:MM או null", "location": "מיקום או null" }]. אם לא מצוינים — [].
+- agentCommission = true רק אם החוזה מזכיר עמלת סוכן; addVat = true רק אם מוזכר שהתשלום בתוספת מע"מ. אחרת null.
+- expectedDate = תאריך התשלום הצפוי (YYYY-MM-DD) אם מצוין. אחרת null.
+- notes = תנאים מיוחדים חשובים שאינם נכללים בשדות האחרים (בקצרה). אחרת null.
+- citations = אובייקט שבו לכל שדה שמילאת (שאינו null/ריק) יש מפתח בשם השדה וערך = ציטוט קצר מילה במילה מהחוזה (עד 25 מילים), ובמידת האפשר מספר הסעיף/העמוד. לשדה שלא מילאת — אל תכלול מפתח.`,
+
+  theater: `אתה מנתח חוזה עבודה של שחקן/ית בתחום התיאטרון בישראל. החזר JSON בלבד (ללא טקסט נוסף, ללא הסברים).
+
+חוק ברזל: החזר ערך לשדה רק אם הוא כתוב במפורש בחוזה. אם לא כתוב — החזר null. לעולם אל תנחש ואל תעתיק ערכי דוגמה.
+
+{
+  "name": null,
+  "amount": null,
+  "theaterShowPrice": null,
+  "theaterMonthlyRehearsal": null,
+  "theaterRehearsalTotal": null,
+  "theaterPostRehearsal": null,
+  "scheduledPayments": [],
+  "plannedShootDates": [],
+  "agentCommission": null,
+  "addVat": null,
+  "expectedDate": null,
+  "notes": null,
+  "citations": {}
+}
+
+הסבר השדות:
+- name = שם ההפקה / ההצגה. amount = הסכום הכולל של החוזה אם מצוין.
+- theaterShowPrice = מחיר להצגה בודדת.
+- theaterMonthlyRehearsal = סכום חודשי לתקופת חזרות (לפני עלייה).
+- theaterRehearsalTotal = סכום כולל לכל תקופת החזרות (אם מוזכר).
+- theaterPostRehearsal = מחיר חזרה בודדת (אחרי עלייה).
+- scheduledPayments = לוח תשלומים אם מצוין: [{ "amount": מספר, "dueDate": "YYYY-MM-DD או null" }]. אם לא — [].
+- plannedShootDates = ימי עבודה/חזרות מתוכננים אם מצוינים: [{ "date": "YYYY-MM-DD", "startTime": "HH:MM או null", "endTime": "HH:MM או null", "location": "מיקום או null" }]. אם לא — [].
+- agentCommission = true רק אם מוזכרת עמלת סוכן; addVat = true רק אם מוזכר מע"מ. אחרת null.
+- expectedDate = תאריך תשלום צפוי (YYYY-MM-DD) אם מצוין. notes = תנאים מיוחדים חשובים (בקצרה).
+- citations = לכל שדה שמילאת — ציטוט קצר מילה במילה מהחוזה (עד 25 מילים) + סעיף/עמוד אם ידוע; מפתח = שם השדה. לשדה שלא מילאת — אל תכלול מפתח.`,
+
+  commercial: `אתה מנתח חוזה עבודה מסחרי / קמפיין של שחקן/ית בישראל. החזר JSON בלבד (ללא טקסט נוסף, ללא הסברים).
+
+חוק ברזל: החזר ערך לשדה רק אם הוא כתוב במפורש בחוזה. אם לא כתוב — החזר null. לעולם אל תנחש ואל תעתיק ערכי דוגמה.
+
+{
+  "name": null,
+  "amount": null,
+  "commercialClient": null,
+  "commercialPlatformList": [],
+  "commercialShootDaysContract": null,
+  "scheduledPayments": [],
+  "plannedShootDates": [],
+  "agentCommission": null,
+  "addVat": null,
+  "expectedDate": null,
+  "notes": null,
+  "citations": {}
+}
+
+הסבר השדות:
+- name = שם הפרויקט / הקמפיין. amount = הסכום הכולל של החוזה בשקלים אם מצוין.
+- commercialClient = שם החברה או המותג.
+- commercialPlatformList = הפלטפורמות שבהן יפורסם התוכן. השתמש אך ורק בתוויות הבאות בדיוק: "אינסטגרם", "טיקטוק", "יוטיוב", "פייסבוק", "טלוויזיה", "רדיו", "שילוט חוצות", "אתר אינטרנט", "הגעה לאירוע", "אחר". אם לא מצוין — [].
+- commercialShootDaysContract = כמות ימי צילום שנקבעו בחוזה (מספר).
+- scheduledPayments = לוח תשלומים אם מצוין: [{ "amount": מספר, "dueDate": "YYYY-MM-DD או null" }]. אם לא — [].
+- plannedShootDates = ימי צילום/עבודה מתוכננים אם מצוינים: [{ "date": "YYYY-MM-DD", "startTime": "HH:MM או null", "endTime": "HH:MM או null", "location": "מיקום או null" }]. אם לא — [].
+- agentCommission = true רק אם מוזכרת עמלת סוכן; addVat = true רק אם מוזכר מע"מ. אחרת null.
+- expectedDate = תאריך תשלום צפוי (YYYY-MM-DD) אם מצוין. notes = תנאים מיוחדים חשובים (למשל תקופת שימוש, בלעדיות) בקצרה.
+- citations = לכל שדה שמילאת — ציטוט קצר מילה במילה מהחוזה (עד 25 מילים) + סעיף/עמוד אם ידוע; מפתח = שם השדה. לשדה שלא מילאת — אל תכלול מפתח.`,
+
+  dubbing: `אתה מנתח חוזה עבודה של שחקן/ית בתחום הדיבוב בישראל. החזר JSON בלבד (ללא טקסט נוסף, ללא הסברים).
+
+חוק ברזל: החזר ערך לשדה רק אם הוא כתוב במפורש בחוזה. אם לא כתוב — החזר null. לעולם אל תנחש ואל תעתיק ערכי דוגמה.
+
+ברירות המחדל של המערכת (שח"ם) — אל תחזיר אותן אלא אם החוזה קובע אחרת במפורש: מייג'ור 300 לשעה ראשונה ו-150 לכל חצי שעה נוספת; עצמאי 200 ו-100; טלוויזיה 150 ו-75; תוספת שיר סולו/דואט 150; טריילר 200 (סכום קבוע); סרט 166 לשעה.
+
+{
+  "name": null,
+  "amount": null,
+  "dubbingProductionType": null,
+  "dubbingFirstHourRate": null,
+  "dubbingHalfHourRate": null,
+  "dubbingSongBonus": null,
+  "dubbingTrailerFee": null,
+  "dubbingFilmHourRate": null,
+  "scheduledPayments": [],
+  "expectedDate": null,
+  "notes": null,
+  "citations": {}
+}
+
+הסבר השדות:
+- name = שם הפרויקט / הסרט / הסדרה. amount = הסכום הכולל של החוזה אם מצוין.
+- dubbingProductionType = "major" (הפקת מייג'ור), "independent" (הפקה עצמאית) או "tv" (טלוויזיה) — רק אם החוזה מציין את סוג ההפקה או תעריפים שמתאימים בבירור לאחד מהם. אחרת null.
+- dubbingFirstHourRate = תעריף השעה הראשונה בשקלים. dubbingHalfHourRate = תעריף לכל חצי שעה נוספת. dubbingSongBonus = תוספת לשיר סולו/דואט. dubbingTrailerFee = סכום קבוע לטריילר. dubbingFilmHourRate = תעריף לשעה להקלטת סרט. כולם רק אם כתובים בחוזה.
+- scheduledPayments = לוח תשלומים אם מצוין: [{ "amount": מספר, "dueDate": "YYYY-MM-DD או null" }]. אם לא — [].
+- expectedDate = תאריך תשלום צפוי (YYYY-MM-DD) אם מצוין. notes = תנאים מיוחדים חשובים בקצרה.
+- citations = לכל שדה שמילאת — ציטוט קצר מילה במילה מהחוזה (עד 25 מילים) + סעיף/עמוד אם ידוע; מפתח = שם השדה. לשדה שלא מילאת — אל תכלול מפתח.`,
+
+  lecture: `אתה מנתח חוזה / הסכם להרצאות, הדרכות או הופעות של שחקן/ית או מרצה בישראל. החזר JSON בלבד (ללא טקסט נוסף, ללא הסברים).
+
+חוק ברזל: החזר ערך לשדה רק אם הוא כתוב במפורש בחוזה. אם לא כתוב — החזר null. לעולם אל תנחש ואל תעתיק ערכי דוגמה.
+
+{
+  "name": null,
+  "amount": null,
+  "lectureClient": null,
+  "lectureEventType": null,
+  "lectureCountContract": null,
+  "lectureEventDates": [],
+  "lectureEventTimes": [],
+  "lectureEventLocations": [],
+  "lectureFeePerEvent": null,
+  "scheduledPayments": [],
+  "expectedDate": null,
+  "notes": null,
+  "citations": {}
+}
+
+הסבר השדות:
+- name = שם ההתקשרות / הפעילות. amount = הסכום הכולל של כל ההתקשרות אם מצוין.
+- lectureClient = הגוף המזמין (חברה / עמותה / בית ספר).
+- lectureEventType = אחד מהערכים בדיוק: "הרצאה", "הרצאת בית ספר", "הדרכה", "הרצאת ערב", "סטאנד אפ", "כנס", "סדנה", "אחר". אם לא ברור — null.
+- lectureCountContract = מספר האירועים שנקבעו בחוזה (מספר).
+- lectureEventDates = תאריכי האירועים (YYYY-MM-DD) אם מצוינים; lectureEventTimes = שעות (HH:MM) לפי אותו סדר; lectureEventLocations = מקומות לפי אותו סדר. אם לא מצוינים — [].
+- lectureFeePerEvent = תשלום לאירוע בודד בשקלים אם מצוין.
+- scheduledPayments = לוח תשלומים אם מצוין: [{ "amount": מספר, "dueDate": "YYYY-MM-DD או null" }]. אם לא — [].
+- expectedDate = תאריך תשלום צפוי (YYYY-MM-DD) אם מצוין. notes = תנאים מיוחדים חשובים בקצרה.
+- citations = לכל שדה שמילאת — ציטוט קצר מילה במילה מהחוזה (עד 25 מילים) + סעיף/עמוד אם ידוע; מפתח = שם השדה. לשדה שלא מילאת — אל תכלול מפתח.`,
+
+  other: `אתה מנתח חוזה / הסכם / הצעת מחיר כללי להכנסה. החזר JSON בלבד (ללא טקסט נוסף, ללא הסברים).
+
+חוק ברזל: החזר ערך לשדה רק אם הוא כתוב במפורש במסמך. אם לא כתוב — החזר null. לעולם אל תנחש ואל תעתיק ערכי דוגמה.
+
+{
+  "name": null,
+  "amount": null,
+  "scheduledPayments": [],
+  "expectedDate": null,
+  "notes": null,
+  "citations": {}
+}
+
+הסבר השדות:
+- name = שם ההתקשרות / העבודה. amount = הסכום הכולל בשקלים אם מצוין.
+- scheduledPayments = לוח תשלומים אם מצוין: [{ "amount": מספר, "dueDate": "YYYY-MM-DD או null" }]. אם לא — [].
+- expectedDate = תאריך תשלום צפוי (YYYY-MM-DD) אם מצוין. notes = תנאים מיוחדים חשובים בקצרה.
+- citations = לכל שדה שמילאת — ציטוט קצר מילה במילה מהמסמך (עד 25 מילים) + סעיף/עמוד אם ידוע; מפתח = שם השדה. לשדה שלא מילאת — אל תכלול מפתח.`,
+
+  workdays: `אתה מנתח מסמך לוח צילומים / לוז הפקה / רשימת ימי עבודה. החזר JSON בלבד (ללא טקסט נוסף) עם השדה הבא:
+{
+  "workDays": [{ "date": "YYYY-MM-DD", "startTime": "HH:MM או null", "endTime": "HH:MM או null", "location": "מיקום או null", "type": "סוג היום (צילום/חזרה/הצגה/הקלטה) או null" }]
 }
 הסבר:
-- commercialClient = שם החברה או המותג
-- commercialPlatformList = מערך הפלטפורמות שבהן יפורסם התוכן. השתמש אך ורק בתוויות הבאות בדיוק כפי שהן: "אינסטגרם", "טיקטוק", "יוטיוב", "פייסבוק", "טלוויזיה", "רדיו", "שילוט חוצות", "אתר אינטרנט", "הגעה לאירוע", "אחר". אם לא נמצא — החזר [].
-- commercialShootDaysContract = כמות ימי צילום שנקבעו בחוזה
-אם שדה לא נמצא — החזר null.`,
+- workDays = מערך כל ימי העבודה/הצילום שמופיעים במסמך. לכל יום: תאריך (date), שעת התחלה (startTime), שעת סיום (endTime), מיקום (location) וסוג (type).
+- החזר את כל הימים שמצאת. אם לא נמצאו ימים — החזר מערך ריק [].`,
 }
 
 async function analyzeDocument({ base64, mediaType, type }, env) {
   const apiKey = env.ANTHROPIC_API_KEY
   if (!apiKey) throw new Error('ANTHROPIC_API_KEY not configured')
   if (!base64) throw new Error('missing base64 file data')
+  if (String(base64).length > MAX_ANALYZE_BYTES) throw new Error('הקובץ גדול מדי לניתוח')
 
   const prompt = PROMPTS[type] || PROMPTS.loan
 
@@ -709,6 +874,7 @@ async function analyzeDocument({ base64, mediaType, type }, env) {
     body: JSON.stringify({
       model: 'claude-sonnet-4-6',
       max_tokens: 4096,
+      temperature: 0,   // קריאת חוזה חייבת להיות יציבה ועקבית
       messages: [{ role: 'user', content }],
     }),
   })
@@ -725,5 +891,8 @@ async function analyzeDocument({ base64, mediaType, type }, env) {
   const jsonMatch = text.match(/\{[\s\S]*\}/)
   if (!jsonMatch) throw new Error('לא הצלחתי לחלץ נתונים מהמסמך')
 
-  return JSON.parse(jsonMatch[0])
+  const parsed = JSON.parse(jsonMatch[0])
+  // סימון גרסת הסכמה החדשה (ערכים רק אם כתובים בחוזה + ציטוטים) — הלקוח משתמש בזה כדי לזהות שרת ישן
+  if (['film', 'theater', 'commercial', 'dubbing', 'lecture', 'other'].includes(type)) parsed.scanVersion = 2
+  return parsed
 }

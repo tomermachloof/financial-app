@@ -4,7 +4,7 @@ import { BrowserRouter } from 'react-router-dom'
 import App from './App'
 import './index.css'
 import { loadState, saveState, supabase } from './lib/supabase'
-import useStore, { patchCloudState } from './store/useStore'
+import useStore, { patchCloudState, SUB_ARRAY_FIELDS } from './store/useStore'
 
 // ── Immediate cloud save: subscribe to every store change ─────────────
 // Fires after initial load is complete (see setupImmediateSave below).
@@ -18,6 +18,58 @@ let _lastKnownCloudTime = 0
 // חשיפה גלובלית — כדי שהרענון האוטומטי ימתין לשמירה פעילה לפני location.replace
 if (typeof window !== 'undefined') {
   window.__isSaveInFlight = () => saveInFlight || queuedSave
+}
+
+// ── מיזוג מערכים מקוננים בפרויקטי הכנסה (sessions/scheduledPayments/plannedShootDates) ──
+// באג שתוקן: שני פרויקטי הכנסה עם אותו ID (אחד לוקאלי, אחד בענן) נחשבו "אותו פריט" —
+// ומי שהיה "מנצח" (חדש יותר) דרס את כל הפריט כולל המערכים המקוננים, גם אם הצד השני
+// הוסיף רשומה (יום צילום, סשן עבודה, פעימת תשלום) שעדיין לא הגיעה אליו. כתוצאה מכך
+// תוספות שנשמרו בהצלחה במכשיר אחד נעלמו בפעם הבאה שנטען מהענן/נשמר ממכשיר אחר.
+// הפתרון: לכל פריט שקיים משני הצדדים, ממזגים את שלושת המערכים לפי ה-ID הפנימי של
+// כל רשומה — מוסיפים רשומות שקיימות רק בצד השני, ומכבדים מחיקות מכוונות (תומבסטונים
+// ב-deletedSubIds) כדי שרשומה שנמחקה בכוונה לא "תחזור לחיים" מגרסה ישנה יותר.
+function mergeFutureIncomeSubArrays(winnerArr, loserArr, winnerDel) {
+  if (!Array.isArray(winnerArr) || !Array.isArray(loserArr) || !loserArr.length) return winnerArr
+  const loserMap = new Map(loserArr.filter(x => x?.id).map(f => [f.id, f]))
+  let anyChanged = false
+  const merged = winnerArr.map(item => {
+    const other = item?.id ? loserMap.get(item.id) : null
+    if (!other) return item
+    let itemChanged = false
+    const patch = {}
+    SUB_ARRAY_FIELDS.forEach(field => {
+      const winnerFieldArr = Array.isArray(item[field]) ? item[field] : []
+      const otherFieldArr  = Array.isArray(other[field]) ? other[field] : []
+      if (!otherFieldArr.length) return
+      const haveIds = new Set(winnerFieldArr.map(x => x?.id).filter(Boolean))
+      const deletedHere = new Set(winnerDel?.[field] || [])
+      const additions = otherFieldArr.filter(x => {
+        if (!x?.id || haveIds.has(x.id)) return false
+        return !deletedHere.has(`${item.id}::${x.id}`)
+      })
+      if (additions.length) {
+        patch[field] = [...winnerFieldArr, ...additions]
+        itemChanged = true
+      }
+    })
+    if (!itemChanged) return item
+    anyChanged = true
+    return { ...item, ...patch }
+  })
+  return anyChanged ? merged : winnerArr
+}
+
+// מאחד את רשימות התומבסטונים משני הצדדים — כדי שידיעת "זה נמחק בכוונה" תתפשט בין מכשירים
+function mergeDeletedSubIds(a, b) {
+  if (!b) return a || {}
+  const merged = {}
+  let changed = false
+  SUB_ARRAY_FIELDS.forEach(field => {
+    const union = new Set([...(a?.[field] || []), ...(b?.[field] || [])])
+    merged[field] = [...union]
+    if (merged[field].length !== (a?.[field] || []).length) changed = true
+  })
+  return changed ? merged : (a || merged)
 }
 
 // ממזג שינויים מהענן לפני שמירה — מונע דריסה של נתונים שמכשיר אחר הוסיף
@@ -87,6 +139,19 @@ function mergeBeforeSave(local, cloud) {
       console.log(`[PreSave] rescued ${newItems.length} new ${key} item(s) from cloud`)
     }
   })
+
+  // sessions/scheduledPayments/plannedShootDates בתוך פריטי futureIncome שכבר קיימים
+  // משני הצדדים — ראה הסבר מפורט ליד mergeFutureIncomeSubArrays למעלה בקובץ.
+  {
+    const baseFI = delta.futureIncome || local.futureIncome || []
+    const mergedFI = mergeFutureIncomeSubArrays(baseFI, cloud.futureIncome || [], local.deletedSubIds)
+    if (mergedFI !== baseFI) {
+      delta.futureIncome = mergedFI
+      console.log('[PreSave] merged nested session/payment/shoot-day records from cloud')
+    }
+    const mergedDel = mergeDeletedSubIds(local.deletedSubIds, cloud.deletedSubIds)
+    if (mergedDel !== local.deletedSubIds) delta.deletedSubIds = mergedDel
+  }
 
   return delta
 }
@@ -346,6 +411,13 @@ Promise.race([loadState(), timeout]).then(async cloudState => {
       deepMergePayments('rentalIncome')
       deepMergePayments('futureIncome')
 
+      // מיזוג sessions/scheduledPayments/plannedShootDates בתוך פריטי futureIncome —
+      // ראה הסבר מפורט ליד mergeFutureIncomeSubArrays למעלה בקובץ. mergeById לוקחת את
+      // הפריט מהענן במלואו לפריטים שקיימים משני הצדדים; הצעד הזה מוסיף אליו רשומות
+      // מקומיות (יום צילום/סשן/פעימה) שחסרות בענן, בלי לדרוס את מה שהענן כבר מכיל.
+      patched.deletedSubIds = mergeDeletedSubIds(patched.deletedSubIds, local.deletedSubIds)
+      patched.futureIncome = mergeFutureIncomeSubArrays(patched.futureIncome || [], local.futureIncome || [], patched.deletedSubIds)
+
       // סינון סופי — הלוואות דיסקונט שנמחקו לא יחזרו אף פעם (גם לא מ-merge)
       const DEAD_LOAN_IDS = new Set(['l10', 'l11', 'l13', 'l1775055941589'])
       const DEAD_LOAN_NAMES = new Set(['דיסקונט תומר', 'דיסקונט יעל'])
@@ -434,6 +506,20 @@ Promise.race([loadState(), timeout]).then(async cloudState => {
           }
         }
       })
+
+      // גם בנתיב הזה (לוקאל "חדש יותר") — למזג sessions/scheduledPayments/plannedShootDates
+      // מהענן לתוך פרויקטי futureIncome קיימים. "לוקאל חדש יותר" מתייחס לזמן השמירה הכללי
+      // ולא מבטיח שכל שדה מקונן בכל פריט הוא הכי עדכני — בלי זה, תוספת שנשמרה בהצלחה
+      // במכשיר אחר יכולה להיעלם כי המכשיר הזה "מנצח" בכללי.
+      const mergedDeletedSubIds = mergeDeletedSubIds(local.deletedSubIds, cloudState.deletedSubIds)
+      if (mergedDeletedSubIds !== local.deletedSubIds) rescuedState.deletedSubIds = mergedDeletedSubIds
+      const baseFI = rescuedState.futureIncome || local.futureIncome || []
+      const mergedFI = mergeFutureIncomeSubArrays(baseFI, cloudState.futureIncome || [], mergedDeletedSubIds)
+      if (mergedFI !== baseFI) {
+        rescuedState.futureIncome = mergedFI
+        console.log('[Sync] merged nested session/payment/shoot-day records from cloud (local-newer path)')
+      }
+
       if (Object.keys(rescuedState).length > 0) useStore.setState(rescuedState)
     }
     // תמיד מחיל יתרות בנק scraped מהענן — עוקף השוואת lastSaved לחלוטין

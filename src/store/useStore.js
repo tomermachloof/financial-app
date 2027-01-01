@@ -9,30 +9,42 @@ import {
   initialFutureIncome,
   initialDebts,
 } from '../data/initialData'
+import { baseToBank, bankToBase, incomeRemainingBase } from '../lib/incomeMath'
 
-// ── המרה בין סכום-בסיס של פרויקט לבין סכום אפקטיבי שנכנס לחשבון הבנק ──
-// המתגים במטה הפרויקט: agentCommission (15%), addVat (18%)
-// סכום שיורד לבנק = בסיס × (1 - 0.15 אם יש סוכן) × (1 + 0.18 אם יש מע״מ)
-// תיאור במילים: הבסיס הוא מה שהפרויקט באמת "שווה". הבנק רואה את הסכום אחרי
-// שהסוכן לוקח את חלקו ואחרי שמע״מ נוסף על היתרה.
-const getFactors = (item) => {
-  const isUSD = item?.currency === 'USD'
-  if (isUSD) return { commission: 1, vat: 1 }
-  return {
-    commission: item?.agentCommission ? 0.85 : 1,
-    vat:        item?.addVat          ? 1.18 : 1,
+// ── המרת סכומי בסיס ↔ בנק (עמלת סוכן / מע״מ) ויתרה לקבלה: מקור אמת יחיד ב-lib/incomeMath ──
+// (נייבא כאן כדי שהמאגר, עמוד ההכנסות, הדשבורד ולוח השנה יחשבו בדיוק אותו דבר)
+// ── פעימות (תשלומים מתוכננים) ──
+// איזון-מחדש של הפעימות הממתינות כך שסכום כל הפעימות = סכום הפרויקט.
+// פעימות שכבר התקבלו (receivedAt) נשארות קבועות; רק הפעימה הממתינה האחרונה
+// סופגת את ההפרש — כדי לא לדרוס סכומים שהמשתמש קבע ידנית בפעימות אחרות.
+const syncPulsesToAmount = (scheduledPayments, newAmount) => {
+  const pulses = scheduledPayments || []
+  if (pulses.length === 0) return pulses
+  const receivedTotal = pulses.filter(p => p.receivedAt).reduce((s, p) => s + (p.amount || 0), 0)
+  const target = (Number(newAmount) || 0) - receivedTotal
+  const pendingIdxs = pulses.map((p, i) => (!p.receivedAt ? i : -1)).filter(i => i >= 0)
+  if (pendingIdxs.length === 0) {
+    // כל הפעימות התקבלו — אם נוסף סכום, צור פעימה חדשה לדלתא
+    return target > 0.5 ? [...pulses, { id: 'scp' + Date.now(), amount: Math.round(target * 100) / 100, dueDate: '' }] : pulses
   }
+  const lastIdx = pendingIdxs[pendingIdxs.length - 1]
+  const sumOtherPending = pulses
+    .filter((p, i) => !p.receivedAt && i !== lastIdx)
+    .reduce((s, p) => s + (p.amount || 0), 0)
+  const lastAmt = Math.max(0, Math.round((target - sumOtherPending) * 100) / 100)
+  return pulses.map((p, i) => (i === lastIdx ? { ...p, amount: lastAmt } : p))
 }
-// baseToBank: ממיר סכום שמופיע בבסיס הפרויקט לסכום שבפועל יגיע לבנק
-const baseToBank = (item, base) => {
-  const { commission, vat } = getFactors(item)
-  return Math.round(base * commission * vat * 100) / 100
-}
-// bankToBase: ממיר סכום שהגיע לבנק לחלק ה"בסיס" שלו (שמקזז את יתרת הפרויקט)
-const bankToBase = (item, bank) => {
-  const { commission, vat } = getFactors(item)
-  return Math.round((bank / commission / vat) * 100) / 100
-}
+
+// ── תומבסטונים לרשומות מקוננות בפרויקטי הכנסה ──
+// sessions/scheduledPayments/plannedShootDates הם מערכים מקוננים בתוך פריט futureIncome
+// שמתעדכנים בנפרד מהפריט עצמו. הסנכרון בין מכשירים (main.jsx) ממזג אותם לפי ID במקום
+// לדרוס פריט שלם — וכדי שמחיקה מכוונת של רשומה בודדת לא "תחזור לחיים" ממכשיר שעוד
+// לא ידע עליה, כל מחיקה נרשמת כאן לפי מפתח `${incomeId}::${subId}`.
+export const SUB_ARRAY_FIELDS = ['sessions', 'scheduledPayments', 'plannedShootDates', 'files']
+const tombstoneSubIds = (deletedSubIds, field, incomeId, subId) => ({
+  ...deletedSubIds,
+  [field]: [...(deletedSubIds?.[field] || []), `${incomeId}::${subId}`],
+})
 
 // חישוב מספר תשלומים שנעשו עד תאריך נתון
 const _paymentsAt = (startDate, chargeDay, durationMonths, asOf) => {
@@ -73,6 +85,7 @@ const useStore = create(
       ratesLastFetched: null,
       lastSaved:       0,
       deletedIds: { accounts: [], loans: [], expenses: [], futureIncome: [], rentalIncome: [], debts: [], investments: [] },
+      deletedSubIds: { sessions: [], scheduledPayments: [], plannedShootDates: [] },
       discountTransferDone: [], // array of 'YYYY-MM' strings
       friendReminders: [],    // array of { loanId, monthKey, reminderSent, moneyReceived, _delta, _accountId }
       confirmDiscountTransfer: (monthKey) =>
@@ -300,7 +313,26 @@ const useStore = create(
 
       // ── Future Income ─────────────────────────
       updateFutureIncome: (id, updates) =>
-        set(s => ({ futureIncome: s.futureIncome.map(f => f.id === id ? { ...f, ...updates } : f) })),
+        set(s => {
+          // אם העדכון מחליף אחד מהמערכים המקוננים (sessions/scheduledPayments/plannedShootDates)
+          // בגרסה קצרה יותר — הרשומות שנעלמו נמחקו בכוונה. רושמים תומבסטון כדי שהסנכרון
+          // בין מכשירים לא "יציל" אותן בחזרה מגרסה ישנה יותר שעדיין מכילה אותן.
+          const item = s.futureIncome.find(f => f.id === id)
+          let deletedSubIds = s.deletedSubIds
+          if (item) {
+            SUB_ARRAY_FIELDS.forEach(field => {
+              if (!Array.isArray(updates[field])) return
+              const before = (item[field] || []).map(x => x?.id).filter(Boolean)
+              const after  = new Set(updates[field].map(x => x?.id).filter(Boolean))
+              const removed = before.filter(bid => !after.has(bid))
+              removed.forEach(subId => { deletedSubIds = tombstoneSubIds(deletedSubIds, field, id, subId) })
+            })
+          }
+          return {
+            futureIncome: s.futureIncome.map(f => f.id === id ? { ...f, ...updates } : f),
+            ...(deletedSubIds !== s.deletedSubIds ? { deletedSubIds } : {}),
+          }
+        }),
       bubbleIncomeToTop: (id) =>
         set(s => {
           const item = s.futureIncome.find(f => f.id === id)
@@ -332,7 +364,9 @@ const useStore = create(
         set(s => {
           const item = s.futureIncome.find(f => f.id === id)
           if (!item) return s
-          const base = item.amount || 0
+          // מזכים רק את היתרה שעוד לא התקבלה — תשלומים חלקיים/פעימות כבר זוכו בחשבון בעת רישומם
+          // (אחרת סימון "התקבל" על פרויקט ששולם בחלקו היה מזכה את הסכום המלא פעם נוספת).
+          const base = incomeRemainingBase(item)
           // הסכום שבפועל מגיע לחשבון הבנק: בסיס × (1-עמלה) × (1+מעמ)
           const amt  = baseToBank(item, base)
           const accId = accountId || item.accountId || null
@@ -409,6 +443,104 @@ const useStore = create(
           })
           return { futureIncome: newFI, accounts }
         }),
+
+      // ── פעימות / תשלומים מתוכננים (scheduledPayments) ──
+      // לוח התשלומים הצפויים של הפרויקט. כל פעימה: { id, amount(בסיס), dueDate, receivedAt?, paymentId?, invoiceFile? }
+      addScheduledPayment: (incomeId, { amount, dueDate }) =>
+        set(s => ({ futureIncome: s.futureIncome.map(f => f.id !== incomeId ? f : {
+          ...f,
+          scheduledPayments: [...(f.scheduledPayments || []), { id: 'scp' + Date.now(), amount: Number(amount) || 0, dueDate: dueDate || '' }],
+        })})),
+      updateScheduledPayment: (incomeId, pulseId, updates) =>
+        set(s => ({ futureIncome: s.futureIncome.map(f => f.id !== incomeId ? f : {
+          ...f,
+          scheduledPayments: (f.scheduledPayments || []).map(p => p.id !== pulseId ? p : {
+            ...p,
+            ...(updates.amount  !== undefined ? { amount: Number(updates.amount) || 0 } : {}),
+            ...(updates.dueDate !== undefined ? { dueDate: updates.dueDate } : {}),
+          }),
+        })})),
+      setScheduledPaymentInvoice: (incomeId, pulseId, { invoiceFile, invoiceFileName }) =>
+        set(s => ({ futureIncome: s.futureIncome.map(f => f.id !== incomeId ? f : {
+          ...f,
+          scheduledPayments: (f.scheduledPayments || []).map(p => p.id !== pulseId ? p : { ...p, invoiceFile, invoiceFileName }),
+        })})),
+      removeScheduledPayment: (incomeId, pulseId) =>
+        set(s => ({
+          futureIncome: s.futureIncome.map(f => f.id !== incomeId ? f : {
+            ...f,
+            scheduledPayments: (f.scheduledPayments || []).filter(p => p.id !== pulseId),
+          }),
+          deletedSubIds: tombstoneSubIds(s.deletedSubIds, 'scheduledPayments', incomeId, pulseId),
+        })),
+      // יצירת N פעימות בחלוקה שווה מתוך סכום הפרויקט (total — אופציונלי, אחרת f.amount)
+      createScheduledPaymentsFromCount: (incomeId, count, total) =>
+        set(s => ({ futureIncome: s.futureIncome.map(f => {
+          if (f.id !== incomeId) return f
+          const n = Math.max(1, Math.min(24, Math.floor(Number(count) || 1)))
+          const tot = Number(total != null ? total : f.amount) || 0
+          const base = Math.floor((tot / n) * 100) / 100
+          const pulses = Array.from({ length: n }, (_, i) => ({
+            id: 'scp' + (Date.now() + i),
+            amount: i === n - 1 ? Math.round((tot - base * (n - 1)) * 100) / 100 : base,
+            dueDate: '',
+          }))
+          return { ...f, scheduledPayments: pulses }
+        })})),
+      // סימון פעימה כהתקבלה — מזכה חשבון בנק כמו תשלום חלקי (יוצר רישום ב-payments[] ומקשר אליו)
+      markScheduledPaymentReceived: (incomeId, pulseId, accountId) =>
+        set(s => {
+          const item = s.futureIncome.find(f => f.id === incomeId)
+          if (!item) return s
+          const pulse = (item.scheduledPayments || []).find(p => p.id === pulseId)
+          if (!pulse) return s
+          const isUSD = item.currency === 'USD'
+          const base = Number(pulse.amount) || 0
+          const bankAmount = isUSD ? base : baseToBank(item, base)
+          const payId = 'pay' + Date.now()
+          const today = new Date().toISOString().slice(0, 10)
+          const payment = { id: payId, amount: base, bankAmount, accountId: accountId || null, date: new Date().toISOString(), _pulseId: pulseId }
+          const newFI = s.futureIncome.map(f => f.id !== incomeId ? f : {
+            ...f,
+            scheduledPayments: (f.scheduledPayments || []).map(p => p.id !== pulseId ? p : { ...p, receivedAt: today, paymentId: payId }),
+            payments: [...(f.payments || []), payment],
+          })
+          if (!accountId || !bankAmount) return { futureIncome: newFI }
+          const accounts = s.accounts.map(a => {
+            if (a.id !== accountId) return a
+            if (isUSD) return { ...a, usdBalance: (a.usdBalance || 0) + bankAmount }
+            return { ...a, balance: (a.balance || 0) + bankAmount }
+          })
+          return { futureIncome: newFI, accounts }
+        }),
+      // ביטול סימון — מסיר את התשלום המקושר ומבטל את הזיכוי בחשבון
+      unmarkScheduledPaymentReceived: (incomeId, pulseId) =>
+        set(s => {
+          const item = s.futureIncome.find(f => f.id === incomeId)
+          if (!item) return s
+          const pulse = (item.scheduledPayments || []).find(p => p.id === pulseId)
+          if (!pulse) return s
+          const payId = pulse.paymentId
+          const payment = (item.payments || []).find(p => p.id === payId)
+          const newFI = s.futureIncome.map(f => f.id !== incomeId ? f : {
+            ...f,
+            scheduledPayments: (f.scheduledPayments || []).map(p => {
+              if (p.id !== pulseId) return p
+              const { receivedAt, paymentId, ...rest } = p
+              return rest
+            }),
+            payments: payId ? (f.payments || []).filter(p => p.id !== payId) : (f.payments || []),
+          })
+          if (!payment || !payment.accountId) return { futureIncome: newFI }
+          const isUSD = item.currency === 'USD'
+          const reversal = payment.bankAmount != null ? payment.bankAmount : payment.amount
+          const accounts = s.accounts.map(a => {
+            if (a.id !== payment.accountId) return a
+            if (isUSD) return { ...a, usdBalance: (a.usdBalance || 0) - reversal }
+            return { ...a, balance: (a.balance || 0) - reversal }
+          })
+          return { futureIncome: newFI, accounts }
+        }),
       // Partial payments on rentalIncome — same logic but on rentalIncome[]
       addRentalPayment: (rentalId, amount, accountId, mKey) =>
         set(s => {
@@ -450,7 +582,9 @@ const useStore = create(
         set(s => ({ futureIncome: s.futureIncome.map(f => {
           if (f.id !== incomeId) return f
           const sessions = [...(f.sessions || []), { ...session, id: 'ws' + Date.now() }]
-          return { ...f, sessions, amount: sessions.reduce((sum, ws) => sum + (ws.amount || 0), 0) }
+          const amount = sessions.reduce((sum, ws) => sum + (ws.amount || 0), 0)
+          const scheduledPayments = f.scheduledPayments?.length ? syncPulsesToAmount(f.scheduledPayments, amount) : f.scheduledPayments
+          return { ...f, sessions, amount, ...(scheduledPayments ? { scheduledPayments } : {}) }
         })})),
       deleteWorkSession: (incomeId, sessionId) =>
         set(s => {
@@ -461,17 +595,24 @@ const useStore = create(
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ type: 'סשן עבודה', name: `${income?.name || incomeId} / ${session?.date || sessionId}`, id: sessionId }),
           }).catch(() => {})
-          return { futureIncome: s.futureIncome.map(f => {
-            if (f.id !== incomeId) return f
-            const sessions = (f.sessions || []).filter(ws => ws.id !== sessionId)
-            return { ...f, sessions, amount: sessions.reduce((sum, ws) => sum + (ws.amount || 0), 0) }
-          })}
+          return {
+            futureIncome: s.futureIncome.map(f => {
+              if (f.id !== incomeId) return f
+              const sessions = (f.sessions || []).filter(ws => ws.id !== sessionId)
+              const amount = sessions.reduce((sum, ws) => sum + (ws.amount || 0), 0)
+              const scheduledPayments = f.scheduledPayments?.length ? syncPulsesToAmount(f.scheduledPayments, amount) : f.scheduledPayments
+              return { ...f, sessions, amount, ...(scheduledPayments ? { scheduledPayments } : {}) }
+            }),
+            deletedSubIds: tombstoneSubIds(s.deletedSubIds, 'sessions', incomeId, sessionId),
+          }
         }),
       updateWorkSession: (incomeId, sessionId, updates) =>
         set(s => ({ futureIncome: s.futureIncome.map(f => {
           if (f.id !== incomeId) return f
           const sessions = (f.sessions || []).map(ws => ws.id === sessionId ? { ...ws, ...updates } : ws)
-          return { ...f, sessions, amount: sessions.reduce((sum, ws) => sum + (ws.amount || 0), 0) }
+          const amount = sessions.reduce((sum, ws) => sum + (ws.amount || 0), 0)
+          const scheduledPayments = f.scheduledPayments?.length ? syncPulsesToAmount(f.scheduledPayments, amount) : f.scheduledPayments
+          return { ...f, sessions, amount, ...(scheduledPayments ? { scheduledPayments } : {}) }
         })})),
 
       // ── Debts ─────────────────────────────────
