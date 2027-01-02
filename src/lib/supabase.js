@@ -80,10 +80,13 @@ export async function saveState(state) {
       .update({ state_v2: serializable, updated_at: new Date().toISOString() })
       .eq('id', STATE_ID)
     if (!error) {
+      // פינוי מקום: בעבר נכתב כאן אחרי כל שמירה עותק מלא כפול של כל הנתונים (כולל קבצים) ל-localStorage —
+      // אף קוד לא קרא אותו, והוא רק איפשר לזיכרון הדפדפן להתמלא. מוחקים אותו כאן, רק אחרי שהענן אישר את השמירה
+      // (כלומר התוכן שלו כבר בענן), ולפני עדכון lastSaved — כדי שכתיבת העותק המקומי הרגיל תצליח.
+      // הגיבוי האמיתי: תמונת-המצב היומית בענן (saveDailySnapshot, 90 יום).
+      try { localStorage.removeItem('financial_state_backup'); localStorage.removeItem('financial_state_backup_ts') } catch {}
       useStore.setState({ lastSaved: now })
       console.log('[Supabase saved to state_v2] at', new Date().toLocaleTimeString(), '| loans:', (serializable.loans||[]).length)
-      // גיבוי אוטומטי אחרי כל שמירה מוצלחת
-      try { localStorage.setItem('financial_state_backup', JSON.stringify(serializable)); localStorage.setItem('financial_state_backup_ts', String(now)) } catch {}
       // גיבוי יומי לענן (לא חוסם את השמירה — כל כשל נבלע בשקט)
       saveDailySnapshot(serializable)
       isSaving = false
@@ -188,8 +191,8 @@ export async function restoreFromSnapshot(id) {
   try {
     const raw = localStorage.getItem(PERSIST_KEY)
     if (raw) { const p = JSON.parse(raw); p.state = restored; localStorage.setItem(PERSIST_KEY, JSON.stringify(p)) }
-    localStorage.setItem('financial_state_backup', JSON.stringify(restored))
-    localStorage.setItem('financial_state_backup_ts', String(restored.lastSaved))
+    // (הוסר: כתיבת עותק מלא כפול ל-financial_state_backup — ראה saveState)
+    localStorage.removeItem('financial_state_backup'); localStorage.removeItem('financial_state_backup_ts')
   } catch {}
   return true
 }
