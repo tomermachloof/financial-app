@@ -147,17 +147,21 @@ export function countInlineFiles(items) {
 // 2) לכל קובץ: העלאה + קריאה חוזרת + השוואה בייט-לבייט
 // 3) רק קובץ שאומת — הרשומה שלו מתקצרת; הכתיבה למאגר היא על המצב החי, לפי מזהים, ורק לרשומה שתוכנה עדיין זהה
 //    למה שהועלה. קובץ שנכשל נשאר בדיוק כמו שהיה.
-export async function migrateIncomeFilesToCloud(onProgress) {
+// restorePoint: true → קודם גיבוי מלא בענן (אם נכשל — עוצרים). ברירת המחדל כבויה: בהעברה האוטומטית כל קובץ מאומת
+// בייט-לבייט לפני שהוא יוצא מהנתונים, ועותק נוסף נשמר במטמון המקומי — והגיבוי המלא (5MB+) עצמו נכשל בטלפון.
+export async function migrateIncomeFilesToCloud(onProgress, { restorePoint: wantRestorePoint = false } = {}) {
   const report = { moved: 0, failed: 0, bytes: 0, failures: [], restorePoint: null, error: null }
   const total = countInlineFiles(useStore.getState().futureIncome).count
   if (!total) return report
 
-  const restorePoint = await saveRestorePoint()
-  if (!restorePoint) {
-    report.error = 'לא הצלחתי ליצור גיבוי מלא בענן לפני ההעברה — ההעברה בוטלה ושום דבר לא שונה.' + (lastRestorePointError ? '\nסיבה: ' + lastRestorePointError : '')
-    return report
+  if (wantRestorePoint) {
+    const restorePoint = await saveRestorePoint()
+    if (!restorePoint) {
+      report.error = 'לא הצלחתי ליצור גיבוי מלא בענן לפני ההעברה — ההעברה בוטלה ושום דבר לא שונה.' + (lastRestorePointError ? '\nסיבה: ' + lastRestorePointError : '')
+      return report
+    }
+    report.restorePoint = restorePoint
   }
-  report.restorePoint = restorePoint
 
   let done = 0
   const tryUpload = async (id, dataUrl, fileName, label) => {
@@ -215,4 +219,101 @@ export async function migrateIncomeFilesToCloud(onProgress) {
     useStore.getState().updateFutureIncome(itemId, patch)
   }
   return report
+}
+
+// ── מסמכי הלוואות (loans[].documents) — אותה שיטה ──
+// מסמך ישן נושא את התוכן ב-dataURL וללא id. במעבר ניתן לו id יציב (הלוואה + שם + תאריך + גודל) — כך שהעברה חוזרת או
+// משני מכשירים במקביל מפיקה את אותה שורה, בלי כפילויות.
+const hashStr = (s) => { let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; return (h >>> 0).toString(36) }
+export function countInlineLoanDocs(loans) {
+  let count = 0, bytes = 0
+  ;(loans || []).forEach(l => (l.documents || []).forEach(d => { if (isInlineBody(d.dataURL)) { count++; bytes += d.dataURL.length } }))
+  return { count, bytes }
+}
+export async function migrateLoanDocsToCloud() {
+  const report = { moved: 0, failed: 0, failures: [] }
+  for (const loanId of useStore.getState().loans.map(l => l.id)) {
+    const loan = useStore.getState().loans.find(l => l.id === loanId)
+    if (!loan) continue
+    const moved = new Map()   // תוכן שהועלה ואומת → id
+    for (const d of loan.documents || []) {
+      if (!isInlineBody(d.dataURL)) continue
+      const id = d.id || `loandoc_${loan.id}_${hashStr((d.name || '') + '|' + (d.uploadedAt || '') + '|' + d.dataURL.length)}`
+      let ok = false
+      try { ok = await uploadFileBody(id, { dataUrl: d.dataURL, fileName: d.name }) } catch (e) { report.failures.push(String(e?.message || e)) }
+      if (ok) { moved.set(d.dataURL, id); cachePut(id, d.dataURL); report.moved++ } else report.failed++
+    }
+    if (!moved.size) continue
+    // כתיבה על המצב החי, לפי התוכן שאומת — מסמך שהשתנה בינתיים לא נוגעים בו
+    const live = useStore.getState().loans.find(l => l.id === loanId)
+    if (!live) continue
+    const documents = (live.documents || []).map(d => {
+      if (!(isInlineBody(d.dataURL) && moved.has(d.dataURL))) return d
+      const { dataURL, ...rest } = d
+      return { ...rest, id: moved.get(dataURL), cloud: true }
+    })
+    useStore.getState().updateLoan(loanId, { documents })
+  }
+  return report
+}
+
+// פתיחה בלשונית חדשה (מסמכי הלוואות): תוכן בתוך הרשומה → מיידי; אחרת מהמטמון/הענן. חלון ריק נפתח מיד (בתוך הלחיצה)
+// כדי ש-Safari לא יחסום אותו אחרי ההמתנה.
+export function openInNewTab(entry) {
+  const show = (dataUrl, popup) => {
+    try {
+      const [meta, b64] = dataUrl.split(',')
+      const mime = meta.match(/:(.*?);/)?.[1] || 'application/octet-stream'
+      const bytes = atob(b64)
+      const arr = new Uint8Array(bytes.length)
+      for (let i = 0; i < bytes.length; i++) arr[i] = bytes.charCodeAt(i)
+      const blobUrl = URL.createObjectURL(new Blob([arr], { type: mime }))
+      if (popup && !popup.closed) popup.location.href = blobUrl
+      else window.open(blobUrl, '_blank')
+    } catch { try { popup?.close() } catch { /* ignore */ } }
+  }
+  if (isInlineBody(entry?.file)) { show(entry.file, null); return }
+  let popup = null
+  try {
+    popup = window.open('', '_blank')
+    popup?.document.write('<p style="font-family:sans-serif;direction:rtl;padding:16px">טוען את הקובץ…</p>')
+  } catch { popup = null }
+  getFileBody(entry)
+    .then(d => { if (!d) throw new Error('missing'); show(d, popup) })
+    .catch(() => { try { popup?.close() } catch { /* ignore */ } alert('לא הצלחתי לפתוח את הקובץ. בדוק שיש חיבור לאינטרנט ונסה שוב.') })
+}
+
+// ── העברה אוטומטית ברקע — בלי כפתורים ובלי הודעות ──
+// בודקת כל דקה אם נשארו קבצים בתוך הנתונים (הכנסות + הלוואות) ומעבירה אותם בשקט, קובץ אחרי קובץ, כל אחד מאומת
+// בייט-לבייט לפני שהוא יוצא מהנתונים. כשל (רשת וכו') → מנסה שוב בהמתנה הולכת וגדלה (עד חצי שעה). שום קובץ לא הולך לאיבוד.
+let autoStarted = false
+let running = false
+let failures = 0
+let nextAllowedAt = 0
+const pendingCount = () => {
+  const s = useStore.getState()
+  return countInlineFiles(s.futureIncome).count + countInlineLoanDocs(s.loans).count
+}
+async function tick() {
+  if (running || Date.now() < nextAllowedAt) return
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return
+  if (typeof window !== 'undefined' && window.__isSaveInFlight?.()) return
+  if (!pendingCount()) { failures = 0; return }
+  running = true
+  try {
+    await migrateIncomeFilesToCloud()
+    await migrateLoanDocsToCloud()
+    if (pendingCount()) { failures++; nextAllowedAt = Date.now() + Math.min(30, 2 ** failures) * 60000 } else failures = 0
+  } catch (e) {
+    console.warn('[cloudFiles] auto-migration error:', e?.message || e)
+    failures++
+    nextAllowedAt = Date.now() + Math.min(30, 2 ** failures) * 60000
+  } finally { running = false }
+}
+export function startAutoFileMigration() {
+  if (autoStarted || typeof window === 'undefined') return
+  autoStarted = true
+  window.__fileMigrationTick = () => { nextAllowedAt = 0; return tick() }   // לבדיקות
+  setTimeout(tick, 4000)
+  setInterval(tick, 60 * 1000)
 }

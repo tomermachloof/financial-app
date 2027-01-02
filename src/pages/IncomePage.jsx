@@ -3,7 +3,7 @@ import { useState, useEffect, useRef } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import useStore from '../store/useStore'
 import { baseToBank, incomeRemainingBase, isOutgoingIncomeItem } from '../lib/incomeMath'
-import { makeFileEntry, makePulseInvoice, getFileBody, countInlineFiles, migrateIncomeFilesToCloud, pulseInvoiceEntry, pulseHasInvoice } from '../lib/cloudFiles'
+import { makeFileEntry, makePulseInvoice, getFileBody, pulseInvoiceEntry, pulseHasInvoice } from '../lib/cloudFiles'
 import Modal, { Field, Input, Select, Textarea, SaveButton, DeleteButton } from '../components/Modal'
 import TimePicker from '../components/TimePicker'
 import Backdrop from '../components/Backdrop'
@@ -407,7 +407,6 @@ export default function IncomePage() {
   const [contractFile, setContractFile] = useState(null) // { dataUrl, fileName } — לתצוגת התווית בלבד
   const [scanReview, setScanReview] = useState(null)     // { result, fileName, projectType } — מסך אישור אחרי סריקת חוזה
   const [uploadingFile, setUploadingFile] = useState(false) // העלאת קובץ מצורף לענן בתהליך
-  const [migrating, setMigrating] = useState(null)          // null | { done, total } — העברת קבצים קיימים לענן
 
   const contractInputRef = useRef(null)
 
@@ -579,28 +578,6 @@ export default function IncomePage() {
   const totalPendingBank = pendingIncoming.reduce((s, f) => s + baseToBank(f, incomeRemainingBase(f)), 0)
   const totalPendingOutgoing = pending.filter(f => isOutgoingIncomeItem(f)).reduce((s, f) => s + Math.abs(f.amount || 0), 0)
   const totalPendingUsd = pending.filter(f => !isOutgoingIncomeItem(f) && f.currency === 'USD').reduce((s, f) => s + incomeRemainingBase(f), 0)
-
-  // ── העברת קבצים שעדיין שמורים בתוך הנתונים אל הענן (ידנית, בלחיצה) ──
-  const inlineFiles = countInlineFiles(futureIncome)
-  const inlineMb = (inlineFiles.bytes / 1024 / 1024).toFixed(1)
-  const runMigration = async () => {
-    if (migrating) return
-    if (!window.confirm(`להעביר ${inlineFiles.count} קבצים (כ-${inlineMb}MB) לענן?\n\nלפני ההעברה ייווצר גיבוי מלא בענן. כל קובץ נבדק בייט-לבייט לפני שהוא יוצא מהנתונים, וקובץ שנכשל נשאר בדיוק כמו שהיה.`)) return
-    setMigrating({ done: 0, total: inlineFiles.count })
-    try {
-      const r = await migrateIncomeFilesToCloud((done, total) => setMigrating({ done, total }))
-      if (r.error) alert(r.error)
-      else {
-        let msg = `הועברו ${r.moved} קבצים לענן (כ-${(r.bytes / 1024 / 1024).toFixed(1)}MB פונו מהנתונים).`
-        if (r.failed) msg += `\n${r.failed} קבצים לא הועברו ונשארו בדיוק כמו שהיו:\n` + r.failures.slice(0, 5).join('\n')
-        if (r.restorePoint) msg += `\nגיבוי מלא נשמר בענן: ${r.restorePoint}`
-        alert(msg)
-      }
-    } catch (e) {
-      alert('ההעברה נעצרה: ' + (e?.message || e) + '\nמה שכבר הועבר ואומת נשמר תקין, והשאר נשאר כמו שהיה.')
-    }
-    setMigrating(null)
-  }
 
   const location = useLocation()
   const navigate = useNavigate()
@@ -1147,10 +1124,10 @@ export default function IncomePage() {
       alert('השמירה נכשלה — ההכנסה לא נשמרה. החלון נשאר פתוח כדי שלא תאבד מה שהקלדת.\nסיבה: ' + reason)
       return
     }
-    // נשמר במאגר, אבל שלב משני נכשל (למשל כתיבת הגיבוי המקומי). בעריכה — מקפיצים לראש בכל זאת. סוגרים ומודיעים.
+    // נשמר במאגר, אבל שלב משני נכשל. בעריכה — מקפיצים לראש בכל זאת, וסוגרים בשקט (בלי הודעה; הסיבה בקונסול).
     if (modal !== 'add' && modal?.item?.id) { try { bubbleIncomeToTop(modal.item.id) } catch { /* משני */ } }
+    console.warn('[IncomePage.save] secondary step failed after the item was stored:', reason)
     closeModal()
-    alert('ההכנסה נשמרה, אבל אירעה שגיאה בשלב משני (למשל שמירה מקומית בדפדפן).\nסיבה: ' + reason)
   }
   const remove       = () => { if (!window.confirm('למחוק את ההכנסה?')) return; deleteFutureIncome(modal.item.id); closeModal() }
   const openReceive  = (item, e) => { e.stopPropagation(); setReceiveAccId(item.accountId || ''); setReceiveModal({ item }) }
@@ -1340,16 +1317,6 @@ export default function IncomePage() {
       </div>
 
       <div className="px-4 pt-4 space-y-3">
-        {inlineFiles.count > 0 && (
-          <div className="card p-3 border border-blue-100 bg-blue-50 space-y-2">
-            <p className="text-xs font-bold text-blue-700">☁️ {inlineFiles.count} קבצים שמורים בתוך הנתונים (כ-{inlineMb}MB)</p>
-            <p className="text-[11px] text-gray-500">העברה לענן מפנה מקום בטלפון ומאיצה את האפליקציה. לפני ההעברה נוצר גיבוי מלא, וכל קובץ נבדק לפני שהוא יוצא מהנתונים.</p>
-            <button type="button" onClick={runMigration} disabled={!!migrating}
-              className="w-full bg-blue-600 disabled:opacity-60 text-white text-xs font-semibold py-2 rounded-xl">
-              {migrating ? `מעביר… ${migrating.done}/${migrating.total}` : 'העבר קבצים לענן'}
-            </button>
-          </div>
-        )}
         {/* סדר הרשימה = סדר המאגר: הכנסה חדשה נכנסת לראש, ושמירת שינוי מקפיצה אותה לראש (bubbleIncomeToTop) */}
         {visible.map(item => (
           <IncomeCard

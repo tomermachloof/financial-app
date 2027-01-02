@@ -71,8 +71,7 @@ const _formulaBalance = (loan, n) => {
 // ── אחסון מקומי בטוח ──
 // כשהדפדפן מלא (QuotaExceeded) — אסור שהשגיאה תיזרק מתוך set() ותקטע פעולה באמצע (למשל בין כתיבה למאגר
 // לסגירת חלון). העותק המקומי הוא רק מטמון: הנתונים נשארים בזיכרון ונשמרים מיד לענן (saveState).
-// מודיעים למשתמש פעם אחת בכל טעינה, עם הסיבה. הפורמט הנשמר זהה לחלוטין לברירת המחדל של zustand.
-let localWriteWarned = false
+// בשקט — בלי הודעה למשתמש (רק לוג בקונסול). הפורמט הנשמר זהה לחלוטין לברירת המחדל של zustand.
 const safeLocalStorage = {
   getItem: (name) => localStorage.getItem(name),
   setItem: (name, value) => {
@@ -80,11 +79,6 @@ const safeLocalStorage = {
       localStorage.setItem(name, value)
     } catch (e) {
       console.warn('[persist] local write failed — data stays in memory and in the cloud:', e)
-      if (!localWriteWarned) {
-        localWriteWarned = true
-        const reason = String(e?.message || e)
-        setTimeout(() => { try { alert('הזיכרון המקומי של הדפדפן מלא, לכן העותק שבמכשיר לא מתעדכן. הנתונים נשמרים בענן כרגיל.\nסיבה: ' + reason) } catch { /* אין חלון */ } }, 0)
-      }
     }
   },
   removeItem: (name) => localStorage.removeItem(name),

@@ -2,7 +2,8 @@ import { useState, useRef, useEffect } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import useStore from '../store/useStore'
 import { analyzeLoanDoc } from '../lib/analyzeLoanDoc'
-import { uploadDocument, deleteDocument } from '../lib/supabase'
+import { deleteDocument } from '../lib/supabase'
+import { makeFileEntry, openInNewTab } from '../lib/cloudFiles'
 import Modal, { Field, Input, Select, Textarea, SaveButton, DeleteButton } from '../components/Modal'
 import { formatILS, calcEndDate, calcRemainingMonths, calcLoanProgress, formatDate } from '../utils/formatters'
 import { calcRemainingBalance } from '../utils/calculations'
@@ -134,17 +135,14 @@ export default function LoansPage() {
     if (!file) return
     setAnalyzing(true)
     try {
-      // ניסיון העלאה לאחסון סופאבייס — אם נכשל, שומר מקומית
-      const loanId = modal?.loan?.id || 'new_' + Date.now()
-      let doc
-      try {
-        const url = await uploadDocument(file, loanId)
-        doc = { name: file.name, type: file.type, url, uploadedAt: new Date().toISOString().split('T')[0] }
-      } catch (uploadErr) {
-        console.warn('[Upload] נכשל, שומר מקומית:', uploadErr)
-        const dataURL = await readFileAsDataURL(file)
-        doc = { name: file.name, type: file.type, dataURL, uploadedAt: new Date().toISOString().split('T')[0] }
-      }
+      // המסמך נשמר בענן ומאומת; אם ההעלאה נכשלת — נשמר בתוך הרשומה (dataURL) כמו בעבר, ולא הולך לאיבוד
+      const dataURL = await readFileAsDataURL(file)
+      const uploadedAt = new Date().toISOString().split('T')[0]
+      const id = 'ld' + Date.now()
+      const entry = await makeFileEntry({ id, type: 'loandoc', fileName: file.name, dataUrl: dataURL, uploadedAt })
+      const doc = entry.cloud
+        ? { id, name: file.name, type: file.type, cloud: true, uploadedAt }
+        : { id, name: file.name, type: file.type, dataURL, uploadedAt }
       setForm(prev => ({ ...prev, documents: [...(prev.documents || []), doc] }))
 
       const result = await analyzeLoanDoc(file)
@@ -371,7 +369,9 @@ export default function LoansPage() {
                       </div>
                     </div>
                     <div className="flex gap-1.5 shrink-0">
-                      <a href={doc.url || doc.dataURL} target="_blank" rel="noopener noreferrer" download={doc.name} className="text-xs bg-blue-50 text-blue-600 px-2 py-1 rounded-lg font-medium inline-block">פתח</a>
+                      {doc.url
+                        ? <a href={doc.url} target="_blank" rel="noopener noreferrer" download={doc.name} className="text-xs bg-blue-50 text-blue-600 px-2 py-1 rounded-lg font-medium inline-block">פתח</a>
+                        : <button type="button" onClick={() => openInNewTab({ id: doc.id, file: doc.dataURL, fileName: doc.name })} className="text-xs bg-blue-50 text-blue-600 px-2 py-1 rounded-lg font-medium inline-block">פתח</button>}
                       <button type="button" onClick={() => { deleteDocument(doc.url); setForm(f => ({ ...f, documents: f.documents.filter((_, j) => j !== i) })) }} className="text-xs bg-red-50 text-red-400 px-2 py-1 rounded-lg font-medium">מחק</button>
                     </div>
                   </div>

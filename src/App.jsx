@@ -1,5 +1,6 @@
 import { Routes, Route } from 'react-router-dom'
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
+import { startAutoFileMigration } from './lib/cloudFiles'
 import BottomNav    from './components/BottomNav'
 import Dashboard    from './pages/Dashboard'
 import CalendarPage from './pages/CalendarPage'
@@ -13,6 +14,8 @@ import SaveToast from './components/SaveToast'
 export default function App() {
   useLiveRates()
   const [showQuickAdd, setShowQuickAdd] = useState(false)
+  // העברת קבצים שעדיין בתוך הנתונים אל הענן — אוטומטית ובשקט ברקע (ראה lib/cloudFiles.js)
+  useEffect(() => { startAutoFileMigration() }, [])
   return (
     <>
       <BottomNav />
