@@ -76,26 +76,26 @@ const SIMPLE_FIELDS = {
   theater: [
     ['name', 'שם ההפקה'], ['amount', 'סכום כולל', money], ['theaterShowPrice', 'מחיר הצגה', money],
     ['theaterMonthlyRehearsal', 'חזרות — סכום חודשי', money], ['theaterRehearsalTotal', 'חזרות — סכום כולל', money],
-    ['theaterPostRehearsal', 'מחיר חזרה בודדת (אחרי עלייה)', money], ['expectedDate', 'תאריך צפוי'],
+    ['theaterPostRehearsal', 'מחיר חזרה בודדת (אחרי עלייה)', money], ['expectedDate', 'תאריך צפוי'], ['contractSignedDate', 'תאריך חתימת חוזה'], ['paymentTerms', 'תנאי תשלום'],
   ],
   commercial: [
     ['name', 'שם הקמפיין'], ['amount', 'סכום כולל', money], ['commercialClient', 'לקוח / מותג'],
     ['commercialPlatformList', 'פלטפורמות', v => (v || []).join(', ')], ['commercialShootDaysContract', 'ימי צילום בחוזה'],
-    ['expectedDate', 'תאריך צפוי'],
+    ['expectedDate', 'תאריך צפוי'], ['contractSignedDate', 'תאריך חתימת חוזה'], ['paymentTerms', 'תנאי תשלום'],
   ],
   dubbing: [
     ['name', 'שם הפרויקט'], ['amount', 'סכום כולל', money],
     ['dubbingProductionType', 'סוג הפקה', v => DUBBING_TYPE_LABELS[v] || v],
     ['dubbingFirstHourRate', 'שעה ראשונה', money], ['dubbingHalfHourRate', 'חצי שעה נוספת', money],
     ['dubbingSongBonus', 'תוספת שיר', money], ['dubbingTrailerFee', 'טריילר (קבוע)', money],
-    ['dubbingFilmHourRate', 'סרט — תעריף לשעה', money], ['expectedDate', 'תאריך צפוי'],
+    ['dubbingFilmHourRate', 'סרט — תעריף לשעה', money], ['expectedDate', 'תאריך צפוי'], ['contractSignedDate', 'תאריך חתימת חוזה'], ['paymentTerms', 'תנאי תשלום'],
   ],
   lecture: [
     ['name', 'שם ההתקשרות'], ['amount', 'סכום כולל', money], ['lectureClient', 'גוף מזמין'], ['lectureEventType', 'סוג אירוע'],
     ['lectureCountContract', 'מספר אירועים מוסכם'], ['lectureEventDates', 'תאריכי אירועים', v => (v || []).join(', ')],
-    ['lectureFeePerEvent', 'תשלום לאירוע (מידע בלבד — לא ממולא אוטומטית)', money], ['expectedDate', 'תאריך צפוי'],
+    ['lectureFeePerEvent', 'תשלום לאירוע (מידע בלבד — לא ממולא אוטומטית)', money], ['expectedDate', 'תאריך צפוי'], ['contractSignedDate', 'תאריך חתימת חוזה'], ['paymentTerms', 'תנאי תשלום'],
   ],
-  other: [['name', 'שם'], ['amount', 'סכום', money], ['expectedDate', 'תאריך צפוי']],
+  other: [['name', 'שם'], ['amount', 'סכום', money], ['expectedDate', 'תאריך צפוי'], ['contractSignedDate', 'תאריך חתימת חוזה'], ['paymentTerms', 'תנאי תשלום']],
 }
 
 // בונה את מסך האישור: שורות (ערך + מקור + ציטוט), אזהרות ודוגמאות חישוב
@@ -128,6 +128,8 @@ export const buildScanReview = (result = {}, projectType = 'film', current = {},
       row('plannedShootDates', 'ימי צילום מתוכננים', `${result.plannedShootDates.length} ימים`, 'contract')
     }
     if (has(result.expectedDate)) row('expectedDate', 'תאריך תשלום צפוי', result.expectedDate, 'contract')
+    if (has(result.contractSignedDate)) row('contractSignedDate', 'תאריך חתימת חוזה', result.contractSignedDate, 'contract')
+    if (has(result.paymentTerms) && String(result.paymentTerms).trim()) row('paymentTerms', 'תנאי תשלום', String(result.paymentTerms).trim(), 'contract')
     validateTiers(T.tiers, T.baseHours).forEach(w => warnings.push(w))
     if (result.agentCommission || result.addVat) {
       warnings.push(`החוזה מזכיר ${[result.agentCommission ? 'עמלת סוכן' : null, result.addVat ? 'מע״מ' : null].filter(Boolean).join(' ו')} — לא מולא אוטומטית; סמן ידנית בטופס אם רלוונטי.`)
@@ -170,6 +172,9 @@ export const applyScanResult = (prev, result, projectType, { platforms = [], now
   if (result.amount != null && num(result.amount) != null) u.amount = result.amount
   if (has(result.expectedDate)) u.expectedDate = result.expectedDate
   if (has(result.notes)) u.notes = result.notes
+  // תאריך חתימה (רק בפורמט תקין YYYY-MM-DD) ותנאי תשלום — שדות ייעודיים בהכנסה, לא רק בהערות. null/ריק לא דורס ערך קיים.
+  if (/^\d{4}-\d{2}-\d{2}$/.test(String(result.contractSignedDate || ''))) u.contractSignedDate = result.contractSignedDate
+  if (has(result.paymentTerms) && String(result.paymentTerms).trim()) u.paymentTerms = String(result.paymentTerms).trim()
   // agentCommission ו-addVat נשארים ידניים — לא ממלאים מהחוזה
 
   if (projectType === 'film') {

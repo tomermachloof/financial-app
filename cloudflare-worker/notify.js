@@ -848,13 +848,22 @@ const PROMPTS = {
 - החזר את כל הימים שמצאת. אם לא נמצאו ימים — החזר מערך ריק [].`,
 }
 
+// שני שדות משותפים לכל סוגי החוזים (מתווספים לפרומפט של כל סוג): תאריך חתימת החוזה ותנאי התשלום.
+const CONTRACT_EXTRA_TYPES = ['film', 'theater', 'commercial', 'dubbing', 'lecture', 'other']
+const CONTRACT_EXTRA_PROMPT = `
+
+שדות נוספים — הוסף אותם לאותו אובייקט JSON שאתה מחזיר, לצד כל השדות שלעיל. אם אינם כתובים במפורש בחוזה — null (אל תנחש):
+- contractSignedDate = תאריך חתימת החוזה (לא תאריך תחילת העבודה/הצילומים/התשלום), בפורמט YYYY-MM-DD. רק אם החוזה נושא תאריך חתימה או תאריך כתיבה מפורש ("נחתם ביום…", "תאריך: …", תאריך ליד החתימות). אם כתוב רק חודש/שנה בלי יום — null.
+- paymentTerms = תנאי התשלום כפי שהוגדרו בחוזה, בקצרה. אם נכתב "שוטף + N" (למשל "שוטף + 30 יום", "שוטף פלוס 45") — החזר בדיוק בצורה "שוטף + N" (למשל "שוטף + 30"). "שוטף" בלבד → "שוטף". תנאים אחרים ("תשלום מיידי", "30 יום מקבלת חשבונית") — ניסוח קצר וקרוב למקור, עד 8 מילים. בלי תנאי תשלום מפורש — null.
+- citations: עבור contractSignedDate ו-paymentTerms (אם מילאת) הוסף גם ציטוט קצר מילה במילה מהחוזה, באותו אובייקט citations.`
+
 async function analyzeDocument({ base64, mediaType, type }, env) {
   const apiKey = env.ANTHROPIC_API_KEY
   if (!apiKey) throw new Error('ANTHROPIC_API_KEY not configured')
   if (!base64) throw new Error('missing base64 file data')
   if (String(base64).length > MAX_ANALYZE_BYTES) throw new Error('הקובץ גדול מדי לניתוח')
 
-  const prompt = PROMPTS[type] || PROMPTS.loan
+  const prompt = (PROMPTS[type] || PROMPTS.loan) + (CONTRACT_EXTRA_TYPES.includes(type) ? CONTRACT_EXTRA_PROMPT : '')
 
   // PDF → document type, images → image type
   const isPdf = mediaType === 'application/pdf'

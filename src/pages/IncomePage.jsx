@@ -75,6 +75,7 @@ const COMMERCIAL_PLATFORMS = ['אינסטגרם','טיקטוק','יוטיוב','
 
 const EMPTY_INCOME = {
   name: '', amount: '', expectedDate: '', notes: '', accountId: '',
+  contractSignedDate: '', paymentTerms: '',   // תאריך חתימת חוזה ותנאי תשלום (למשל "שוטף + 30") — ממולאים גם מסריקת חוזה
   sessions: [], scheduledPayments: [], plannedShootDates: [], agentCommission: false, addVat: false, invoiceSent: false, invoiceFile: null, invoiceFileName: null,
   owner: 'tomer',
   projectType: 'film',
@@ -401,6 +402,9 @@ export default function IncomePage() {
   const [workDayDragActive,   setWorkDayDragActive]   = useState(false)
   const [autoOpenWorkDayEnd,  setAutoOpenWorkDayEnd]  = useState(false)
   const [distLoading,  setDistLoading]  = useState(false)
+  const [distError,    setDistError]    = useState(false)   // חישוב המרחק נכשל — הודעה קטנה בשורה (לא חלון קופץ)
+  const distTimerRef = useRef(null)
+  const distReqRef   = useRef(0)
   const [showPartialModal, setShowPartialModal] = useState(false)
   const [analyzing, setAnalyzing] = useState(false)
   const [dragOver, setDragOver] = useState(false)
@@ -597,6 +601,8 @@ export default function IncomePage() {
       ...EMPTY_INCOME,
       ...item,
       expectedDate: item.expectedDate || '',
+      contractSignedDate: item.contractSignedDate || '',
+      paymentTerms: item.paymentTerms || '',
       sessions,
       owner: item.owner || '',
       projectType: item.projectType || 'film',
@@ -693,6 +699,32 @@ export default function IncomePage() {
       return roundUpQuarter(timeDiffHours(newSess.pickupTime, newSess.returnTime))
     }
     return null
+  }
+
+  // ── מרחק מהבית (אוטומטי): מעל 20 ק"מ → החישוב עובר לשעות מהאיסוף עד החזור ("כולל נסיעות"); עד 20 → לפי שעות הצילום ──
+  // רץ אוטומטית 1.2 שניות אחרי שמפסיקים להקליד מיקום סט (ובלחיצה על "בדוק"). תשובה מאוחרת של מיקום ישן מתעלמים ממנה.
+  const lookupDistance = async (loc) => {
+    const reqId = ++distReqRef.current
+    setDistLoading(true)
+    setDistError(false)
+    const result = await calcDistanceFromHome(loc)
+    if (reqId !== distReqRef.current) return
+    setDistLoading(false)
+    if (!result) { setDistError(true); return }
+    setNewSess(s => (String(s.setLocation || '').trim() !== loc ? s : {
+      ...s,
+      setDistanceKm: result.distanceKm,
+      setIsAboveThreshold: result.isAboveThreshold,
+      useTravelForCalc: result.isAboveThreshold,
+    }))
+  }
+  const onSetLocationChange = (v) => {
+    setNewSess(s => ({ ...s, setLocation: v, setDistanceKm: null, setIsAboveThreshold: null }))
+    setDistError(false)
+    clearTimeout(distTimerRef.current)
+    distReqRef.current++   // מבטל בקשה קודמת שעדיין רצה
+    setDistLoading(false)
+    if (v.trim().length >= 3) distTimerRef.current = setTimeout(() => lookupDistance(v.trim()), 1200)
   }
 
   // בונה אובייקט רישום מתוך ערכי הטופס הנוכחיים. מחזיר null אם אין מספיק נתונים.
@@ -1094,6 +1126,8 @@ export default function IncomePage() {
       sessions,
       amount:       finalAmount,
       expectedDate: form.expectedDate || null,
+      contractSignedDate: form.contractSignedDate || null,
+      paymentTerms: String(form.paymentTerms || '').trim() || null,
     }
     if (modal === 'add') {
       // פרויקט חדש: הקבצים (חוזה / לוז שנסרקו) נמצאים ב-form.files ונשמרים עם הפרויקט
@@ -2336,25 +2370,13 @@ export default function IncomePage() {
                     <div className="flex gap-2">
                       <Input
                         value={newSess.setLocation}
-                        onChange={v => setNewSess(s => ({ ...s, setLocation: v, setDistanceKm: null, setIsAboveThreshold: null }))}
+                        onChange={onSetLocationChange}
                         placeholder="למשל: הרצליה, באר שבע, ירושלים..."
                       />
                       <button
                         type="button"
                         disabled={distLoading || !newSess.setLocation || newSess.setLocation.trim().length < 3}
-                        onClick={async () => {
-                          setDistLoading(true)
-                          const result = await calcDistanceFromHome(newSess.setLocation)
-                          setDistLoading(false)
-                          if (result) {
-                            setNewSess(s => ({
-                              ...s,
-                              setDistanceKm: result.distanceKm,
-                              setIsAboveThreshold: result.isAboveThreshold,
-                              useTravelForCalc: result.isAboveThreshold,
-                            }))
-                          }
-                        }}
+                        onClick={() => { clearTimeout(distTimerRef.current); lookupDistance(newSess.setLocation.trim()) }}
                         className="shrink-0 px-3 py-2 bg-blue-600 text-white text-xs font-semibold rounded-xl disabled:opacity-40"
                       >
                         {distLoading ? '...' : 'בדוק'}
@@ -2366,8 +2388,14 @@ export default function IncomePage() {
                       <span>{newSess.setIsAboveThreshold ? '🚗' : '📍'}</span>
                       <span>{newSess.setDistanceKm} ק״מ מהבית</span>
                       <span className="mr-auto">—</span>
-                      <span>{newSess.setIsAboveThreshold ? 'חישוב מיציאה מהבית' : 'חישוב מהגעה לסט'}</span>
+                      <span>{newSess.setIsAboveThreshold ? 'חישוב משעת האיסוף (מעל 20 ק״מ)' : 'חישוב מהגעה לסט'}</span>
                     </div>
+                  )}
+                  {newSess.setIsAboveThreshold && newSess.setDistanceKm != null && getTravelHours() == null && (
+                    <p className="text-[11px] text-orange-600">מעל 20 ק״מ: החישוב הוא משעת האיסוף עד שעת החזור — מלא שעת איסוף ושעת חזור למטה.</p>
+                  )}
+                  {distError && newSess.setDistanceKm == null && (
+                    <p className="text-[11px] text-gray-400">לא הצלחתי לחשב את המרחק אוטומטית. אפשר ללחוץ שוב על ״בדוק״ או לבחור ידנית ״כולל נסיעות״.</p>
                   )}
                 </div>
               )}
@@ -3126,6 +3154,21 @@ export default function IncomePage() {
           <Field label="תאריך צפוי" hint="השאר ריק אם לא ידוע">
             <Input type="date" value={form.expectedDate} onChange={v => set('expectedDate', v)} />
           </Field>
+          {/* פרטי חוזה קטנים: תאריך חתימה + תנאי תשלום (ממולאים גם בסריקת חוזה) */}
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="תאריך חתימת חוזה">
+              <Input type="date" value={form.contractSignedDate} onChange={v => set('contractSignedDate', v)} />
+            </Field>
+            <Field label="תנאי תשלום">
+              <Input value={form.paymentTerms} onChange={v => set('paymentTerms', v)} placeholder="למשל: שוטף + 30" />
+            </Field>
+          </div>
+          <div className="flex flex-wrap gap-1 -mt-2 mb-3">
+            {['שוטף', 'שוטף + 30', 'שוטף + 45', 'שוטף + 60', 'שוטף + 90'].map(t => (
+              <button key={t} type="button" onClick={() => set('paymentTerms', form.paymentTerms === t ? '' : t)}
+                className={`text-[11px] px-2 py-0.5 rounded-full border ${form.paymentTerms === t ? 'bg-blue-600 text-white border-blue-600' : 'bg-white text-gray-500 border-gray-200'}`}>{t}</button>
+            ))}
+          </div>
           <Field label="הערות">
             <Textarea value={form.notes} onChange={v => set('notes', v)} placeholder="הערות..." rows={8} />
           </Field>
@@ -3897,6 +3940,13 @@ function IncomeCard({ item, onEdit, onReceive, onUndo, onWorkLog, onClose, onReo
           {item.expectedDate && (
             <p className={`text-xs mt-1 ${hasGradient ? 'text-white text-opacity-70' : 'text-gray-400'}`}>
               {isReceived ? 'התקבל' : 'צפוי'}: {formatDate(item.expectedDate)}
+            </p>
+          )}
+          {(item.contractSignedDate || item.paymentTerms) && (
+            <p className={`text-[11px] mt-0.5 ${hasGradient ? 'text-white text-opacity-70' : 'text-gray-400'}`}>
+              {item.contractSignedDate && `נחתם ${formatDate(item.contractSignedDate)}`}
+              {item.contractSignedDate && item.paymentTerms && ' · '}
+              {item.paymentTerms}
             </p>
           )}
           {item.notes && (

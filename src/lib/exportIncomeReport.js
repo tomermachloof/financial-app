@@ -223,6 +223,8 @@ export function buildReportSummaryText(item, options = {}) {
   const lines = []
   lines.push(`דיווח עבודה — ${item.name || 'פרויקט'}`)
   lines.push(`תקופה: ${period}`)
+  if (item.contractSignedDate) lines.push(`תאריך חתימת חוזה: ${formatDate(item.contractSignedDate)}`)
+  if (item.paymentTerms) lines.push(`תנאי תשלום: ${item.paymentTerms}`)
   lines.push('')
   if (sessions.length > 0) {
     sessions.forEach(ws => {
@@ -497,6 +499,8 @@ export function exportIncomeReport(item, cutoffDate, options = {}) {
   <div class="info">
     <div class="info-row"><span class="info-label">עבור:</span><span class="info-value">${escapeHtml(ownerLabel(item.owner))}</span></div>
     <div class="info-row"><span class="info-label">שם הפרויקט:</span><span class="info-value">${safeName}</span></div>
+    ${item.contractSignedDate ? `<div class="info-row"><span class="info-label">תאריך חתימת חוזה:</span><span class="info-value">${escapeHtml(formatDate(item.contractSignedDate))}</span></div>` : ''}
+    ${item.paymentTerms ? `<div class="info-row"><span class="info-label">תנאי תשלום:</span><span class="info-value">${escapeHtml(item.paymentTerms)}</span></div>` : ''}
     <div class="info-row"><span class="info-label">תאריך הפקה:</span><span class="info-value">${escapeHtml(todayStr)}</span></div>
     <div class="info-row"><span class="info-label">תקופת דיווח:</span><span class="info-value">${fromStr ? `${escapeHtml(fromStr)} – ${escapeHtml(cutoffStr)}` : `עד ${escapeHtml(cutoffStr)}`}</span></div>
   </div>
