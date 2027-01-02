@@ -154,17 +154,24 @@ export async function loadSnapshot(id) {
 }
 
 // שמירת המצב הנוכחי כנקודת-גיבוי בלתי-משתנה (לפני שחזור) — כדי שהשחזור יהיה הפיך
+// הסיבה לכישלון האחרון של saveRestorePoint — כדי שהקורא יוכל להציג אותה למשתמש
+export let lastRestorePointError = ''
 export async function saveRestorePoint() {
+  lastRestorePointError = ''
   try {
     const fresh = useStore.getState()
     const serializable = Object.fromEntries(Object.entries(fresh).filter(([, v]) => typeof v !== 'function'))
     const id = `snap_pre_${Date.now()}`
+    // עותק אחד בלבד (state_v2) — בדיוק כמו שמירת המצב הראשי. בעבר נכתב העותק פעמיים (גם ל-state), וכשהנתונים גדלו
+    // ל-5MB+ השורה (10MB+) נדחתה בענן. הקריאה (loadSnapshot) קוראת state_v2 קודם, ולכן אין שינוי בשחזור.
+    // העמודה state נשארת אובייקט קטן כדי שלא תהיה ריקה.
     const { error } = await supabase
       .from('app_state')
-      .upsert({ id, state: serializable, state_v2: serializable, updated_at: new Date().toISOString() }, { onConflict: 'id' })
-    if (error) { console.warn('[Snapshot] restore-point failed:', error.message); return null }
+      .upsert({ id, state: { kind: 'restore-point', lastSaved: serializable.lastSaved || null }, state_v2: serializable, updated_at: new Date().toISOString() }, { onConflict: 'id' })
+    if (error) { lastRestorePointError = error.message || 'שגיאה לא ידועה'; console.warn('[Snapshot] restore-point failed:', error.message); return null }
     return id
   } catch (e) {
+    lastRestorePointError = String(e?.message || e)
     console.warn('[Snapshot] restore-point error:', e?.message || e)
     return null
   }

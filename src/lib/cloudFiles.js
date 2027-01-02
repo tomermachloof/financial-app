@@ -9,7 +9,7 @@
 //     בתוך הרשומה כמו בעבר. קובץ לעולם לא הולך לאיבוד.
 //   • רשומה ישנה עם תוכן בתוך `file` ממשיכה לעבוד בדיוק כמו קודם (תאימות מלאה בין מכשירים וגרסאות).
 //   • העברת קבצים קיימים (migrateIncomeFilesToCloud): גיבוי מלא → העלאה + אימות בייט-לבייט → רק אז מקצרים את הרשומה.
-import { supabase, saveRestorePoint } from './supabase'
+import { supabase, saveRestorePoint, lastRestorePointError } from './supabase'
 import useStore from '../store/useStore'
 
 export const isInlineBody = (s) => typeof s === 'string' && s.startsWith('data:')
@@ -154,7 +154,7 @@ export async function migrateIncomeFilesToCloud(onProgress) {
 
   const restorePoint = await saveRestorePoint()
   if (!restorePoint) {
-    report.error = 'לא הצלחתי ליצור גיבוי מלא בענן לפני ההעברה — ההעברה בוטלה ושום דבר לא שונה.'
+    report.error = 'לא הצלחתי ליצור גיבוי מלא בענן לפני ההעברה — ההעברה בוטלה ושום דבר לא שונה.' + (lastRestorePointError ? '\nסיבה: ' + lastRestorePointError : '')
     return report
   }
   report.restorePoint = restorePoint
