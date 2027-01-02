@@ -853,9 +853,29 @@ const CONTRACT_EXTRA_TYPES = ['film', 'theater', 'commercial', 'dubbing', 'lectu
 const CONTRACT_EXTRA_PROMPT = `
 
 שדות נוספים — הוסף אותם לאותו אובייקט JSON שאתה מחזיר, לצד כל השדות שלעיל. אם אינם כתובים במפורש בחוזה — null (אל תנחש):
-- contractSignedDate = תאריך חתימת החוזה (לא תאריך תחילת העבודה/הצילומים/התשלום), בפורמט YYYY-MM-DD. רק אם החוזה נושא תאריך חתימה או תאריך כתיבה מפורש ("נחתם ביום…", "תאריך: …", תאריך ליד החתימות). אם כתוב רק חודש/שנה בלי יום — null.
+- contractSignedDate = תאריך החוזה (לא תאריך תחילת העבודה/הצילומים/התשלום), בפורמט YYYY-MM-DD. תאריך כתיבה/עריכה/חתימה שכתוב בגוף ההסכם נחשב — למשל "שנערך ביום 01 בחודש ספטמבר לשנת 2026" → 2026-09-01, "נחתם ב-15 בדצמבר 2026" → 2026-12-15, או תאריך ליד החתימות. המר שמות חודשים בעברית למספר. אל תשתמש בחותמות או בכותרות של אישור תבנית/נוסח (למשל "נבדק על ידי שח"ם ואושר ביום 9.3.2025" בראש העמודים) — אלה אינן תאריך החוזה. אם אין תאריך מפורש של עריכה/חתימה, או שכתוב רק חודש/שנה בלי יום — null.
+- notes (הנחיה זו עדיפה על כל הנחיה קודמת בנוגע ל-notes): רשימה קצרה בעברית, מופרדת בנקודה-פסיק, של כל תנאי בחוזה שנוגע לכסף או לשעות עבודה ואינו כלול בשדות האחרים. בדוק ידנית אחד-אחד והכלל כל אחד שכתוב בחוזה: (1) חזרות ומדידות — האם בתשלום או ללא תשלום (למשל "חזרה ראשונה ומדידות ללא תשלום"), ומה התעריף לחזרות נוספות; (2) שעות נסיעה — האם נחשבות כחלק מיום העבודה; (3) ימים שבהם אורך יום העבודה שונה (למשל יום שישי 10 שעות) או מוגבל; (4) הפניה להסכם קיבוצי (כגון שח"ם) לשעות נוספות או לפרטים שלא נקבעו; (5) מינימום ימי צילום/עבודה מובטחים ותשלום גם בביטול; תקופת הצילומים/העבודה; (6) תשלומים נוספים (סטילס, פוסט-פרודקשן, קידום, תוספות) עם סכומים; (7) עמלת סוכנות — אם נזכרת, האם נקבע אחוז, ואם השדה ריק בחוזה כתוב "אחוז עמלת סוכנות לא מולא בחוזה"; (8) תקופת שימוש, בלעדיות, סודיות, בינה מלאכותית, תנאי ביטול. כלול רק מה שכתוב בפועל, בלי להמציא, ובלי לחזור על ערכים שכבר נמצאים בשדות אחרים.
 - paymentTerms = תנאי התשלום כפי שהוגדרו בחוזה, בקצרה. אם נכתב "שוטף + N" (למשל "שוטף + 30 יום", "שוטף פלוס 45") — החזר בדיוק בצורה "שוטף + N" (למשל "שוטף + 30"). "שוטף" בלבד → "שוטף". תנאים אחרים ("תשלום מיידי", "30 יום מקבלת חשבונית") — ניסוח קצר וקרוב למקור, עד 8 מילים. בלי תנאי תשלום מפורש — null.
 - citations: עבור contractSignedDate ו-paymentTerms (אם מילאת) הוסף גם ציטוט קצר מילה במילה מהחוזה, באותו אובייקט citations.`
+
+// תיקון JSON של מודל: מרכאות לא מוברחות בתוך ערכי טקסט (למשל ש"ח, מע"מ או ציטוט מהחוזה שכולל מרכאות).
+// המודל כותב כל מפתח בשורה נפרדת, ולכן מתקנים שורה-שורה: בתוך הערך שבין המרכאה הראשונה לאחרונה בשורה — מבריחים כל מרכאה.
+function repairModelJson(src) {
+  return String(src).split('\n').map(line => {
+    const m = line.match(/^(\s*"[^"\n]+"\s*:\s*)"(.*)"(\s*,?\s*)$/)
+    if (!m) return line
+    const inner = m[2].replace(/\\"/g, '\u0000').replace(/"/g, '\\"').replace(/\u0000/g, '\\"')
+    return m[1] + '"' + inner + '"' + m[3]
+  }).join('\n')
+}
+function parseModelJson(text) {
+  const m = String(text || '').match(/\{[\s\S]*\}/)
+  if (!m) return null
+  for (const candidate of [m[0], repairModelJson(m[0])]) {
+    try { return JSON.parse(candidate) } catch { /* ננסה את הבא */ }
+  }
+  return null
+}
 
 async function analyzeDocument({ base64, mediaType, type }, env) {
   const apiKey = env.ANTHROPIC_API_KEY
@@ -871,36 +891,36 @@ async function analyzeDocument({ base64, mediaType, type }, env) {
     ? { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: base64 } }
     : { type: 'image', source: { type: 'base64', media_type: mediaType || 'image/jpeg', data: base64 } }
 
-  const content = [fileBlock, { type: 'text', text: prompt }]
-
-  const res = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': apiKey,
-      'anthropic-version': '2023-06-01',
-    },
-    body: JSON.stringify({
-      model: 'claude-sonnet-4-6',
-      max_tokens: 4096,
-      temperature: 0,   // קריאת חוזה חייבת להיות יציבה ועקבית
-      messages: [{ role: 'user', content }],
-    }),
-  })
-
-  if (!res.ok) {
-    const errText = await res.text()
-    throw new Error(`Claude API ${res.status}: ${errText}`)
+  const askClaude = async (extraInstruction) => {
+    const content = [fileBlock, { type: 'text', text: extraInstruction ? prompt + '\n\n' + extraInstruction : prompt }]
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model: 'claude-sonnet-4-6',
+        max_tokens: 4096,
+        temperature: 0,   // קריאת חוזה חייבת להיות יציבה ועקבית
+        messages: [{ role: 'user', content }],
+      }),
+    })
+    if (!res.ok) {
+      const errText = await res.text()
+      throw new Error(`Claude API ${res.status}: ${errText}`)
+    }
+    const data = await res.json()
+    return data.content?.[0]?.text || ''
   }
 
-  const data = await res.json()
-  const text = data.content?.[0]?.text || ''
-
-  // Extract JSON from response
-  const jsonMatch = text.match(/\{[\s\S]*\}/)
-  if (!jsonMatch) throw new Error('לא הצלחתי לחלץ נתונים מהמסמך')
-
-  const parsed = JSON.parse(jsonMatch[0])
+  // JSON מהמודל: ניסיון ישיר → תיקון מרכאות בתוך טקסט (ש"ח, מע"מ, ציטוט עם מרכאות) → ניסיון חוזר אחד מול המודל
+  let parsed = parseModelJson(await askClaude())
+  if (!parsed) {
+    parsed = parseModelJson(await askClaude('התשובה הקודמת לא הייתה JSON תקין. החזר שוב את אותו ניתוח בדיוק כ-JSON תקין בלבד: כל מרכאה (") שנמצאת בתוך טקסט של ערך או ציטוט חייבת להיות מוברחת כך: \\" (למשל ש\\"ח, מע\\"מ), ואסור מעבר שורה בתוך ערך טקסט.'))
+  }
+  if (!parsed) throw new Error('לא הצלחתי לקרוא את תשובת הניתוח. נסה שוב.')
   // סימון גרסת הסכמה החדשה (ערכים רק אם כתובים בחוזה + ציטוטים) — הלקוח משתמש בזה כדי לזהות שרת ישן
   if (['film', 'theater', 'commercial', 'dubbing', 'lecture', 'other'].includes(type)) parsed.scanVersion = 2
   return parsed
