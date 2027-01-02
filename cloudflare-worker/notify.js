@@ -877,13 +877,22 @@ function parseModelJson(text) {
   return null
 }
 
+// קולנוע/טלוויזיה בלבד: תנאים שמשנים את החישוב. true רק כשהחוזה כותב זאת במפורש (אחרת null — לעולם לא false).
+const FILM_EXTRA_PROMPT = `
+
+שדות נוספים לקולנוע/טלוויזיה — הוסף גם אותם לאותו אובייקט JSON (null אם אינם כתובים במפורש בחוזה; אל תנחש):
+- fridayBaseHours = אם החוזה קובע שאורך יום צילומים ביום שישי שונה מהיום הרגיל (למשל "ביום ו' 10 שעות") — מספר השעות בלבד (10). אחרת null.
+- firstRehearsalUnpaid = true רק אם החוזה קובע במפורש שהחזרה הראשונה ללא תשלום (למשל "חזרה ראשונה … ללא תשלום"). אחרת null.
+- fittingsUnpaid = true רק אם החוזה קובע במפורש שהמדידות (מדידת תלבושות/פרופסים וכד') ללא תשלום. אחרת null.
+- citations: עבור כל אחד מהשדות האלה שמילאת הוסף ציטוט קצר מילה במילה מהחוזה.`
+
 async function analyzeDocument({ base64, mediaType, type }, env) {
   const apiKey = env.ANTHROPIC_API_KEY
   if (!apiKey) throw new Error('ANTHROPIC_API_KEY not configured')
   if (!base64) throw new Error('missing base64 file data')
   if (String(base64).length > MAX_ANALYZE_BYTES) throw new Error('הקובץ גדול מדי לניתוח')
 
-  const prompt = (PROMPTS[type] || PROMPTS.loan) + (CONTRACT_EXTRA_TYPES.includes(type) ? CONTRACT_EXTRA_PROMPT : '')
+  const prompt = (PROMPTS[type] || PROMPTS.loan) + (CONTRACT_EXTRA_TYPES.includes(type) ? CONTRACT_EXTRA_PROMPT : '') + (type === 'film' ? FILM_EXTRA_PROMPT : '')
 
   // PDF → document type, images → image type
   const isPdf = mediaType === 'application/pdf'

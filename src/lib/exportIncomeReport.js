@@ -101,6 +101,7 @@ const describeSessionHtml = (ws) => {
       parts.push(`${ws.shootStart}–${ws.shootEnd}`)
       parts.push(exactDuration(ws.shootStart, ws.shootEnd))
     }
+    if (ws.unpaidByContract) parts.push('ללא תשלום לפי החוזה')
     return parts.length > 0 ? parts.join('<br>') : '—'
   }
   // Theater types

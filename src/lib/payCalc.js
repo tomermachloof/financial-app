@@ -66,6 +66,30 @@ export const validateTiers = (tiers, baseHours) => {
   return warnings
 }
 
+// ── יום שישי: חוזים רבים קובעים אורך יום קצר יותר ביום שישי ("ביום ו' 10 שעות") ──
+// התאריך נקרא לפי אזור הזמן המקומי (בלי הסטות UTC).
+export const isFridayDate = (dateStr) => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr || ''))
+  if (!m) return false
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).getDay() === 5
+}
+
+// תנאי החישוב של יום צילום לפי התאריך שלו.
+//   • יום רגיל: שעות היום מהחוזה (baseHours), המדרגות כפי שהן.
+//   • יום שישי, כשהחוזה קבע אורך יום שישי (fridayBaseHours): שעות היום = אורך יום שישי, והמדרגות זזות בהפרש
+//     (יום רגיל 12 ויום שישי 10 → המדרגות 13/15/17 הופכות ל-11/13/15). ערך שעה = תעריף ÷ שעות אותו יום,
+//     אלא אם החוזה קבע ערך שעה קבוע (hourlyRate) — אז הוא נשאר.
+// בלי אורך יום שישי בחוזה — כל הימים זהים.
+export const photoDayTermsForDate = ({ date, baseHours, fridayBaseHours, hourlyRate, tiers }) => {
+  const B = effectiveBaseHours(baseHours)
+  const baseTiers = Array.isArray(tiers) ? tiers : DEFAULT_OT_TIERS
+  const F = Number(fridayBaseHours)
+  if (isFridayDate(date) && Number.isFinite(F) && F > 0 && F !== B) {
+    return { baseHours: F, hourlyRate: hourlyRate ?? null, tiers: shiftTiers(baseTiers, F - B), friday: true }
+  }
+  return { baseHours: B, hourlyRate: hourlyRate ?? null, tiers: baseTiers, friday: false }
+}
+
 // חישוב סכום יום צילום לפי שעות העבודה, תעריף היום, מדרגות ושעות היום לפי החוזה.
 // מחזיר { baseAmt, overtimeAmt, total, breakdown: [{ label, amount }], baseHours, hourlyBase, hours }
 // כל שורה וכל סכום מעוגלים לאגורה, והסה"כ הוא סכום השורות — כך שהפירוט תמיד מסתכם בדיוק.

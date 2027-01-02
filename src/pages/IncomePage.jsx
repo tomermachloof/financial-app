@@ -11,7 +11,7 @@ import PartialPaymentModal from '../components/PartialPaymentModal'
 import { exportIncomeReport, buildReportSummaryText, projectStartDate } from '../lib/exportIncomeReport'
 import {
   DEFAULT_OT_TIERS, STANDARD_BASE_HOURS, roundUpQuarter, timeDiffHours,
-  computePhotoDayAmount, computeRehearsalAmount, shiftTiers, validateTiers, describePhotoDayCalc,
+  computePhotoDayAmount, computeRehearsalAmount, shiftTiers, validateTiers, describePhotoDayCalc, photoDayTermsForDate,
 } from '../lib/payCalc'
 import { calcDistanceFromHome } from '../lib/distanceCalc'
 import { analyzeContractDoc } from '../lib/analyzeContractDoc'
@@ -58,13 +58,30 @@ const countRehearsals = (sessions) =>
 
 // חישוב-מחדש של סכומי כל החזרות/מדידות לפי מספרן הכולל בפרויקט (בודדת=30% / מרובה=15% לבלוק).
 // משתמש בערכים השמורים בכל session. לא נוגע ב-manualMode. מחזיר מערך חדש.
-const recomputeRehearsals = (sessions) => {
+// אילו חזרות/מדידות הן "ללא תשלום לפי החוזה": כל המדידות (אם fittingsUnpaid) והחזרה *הראשונה* (אם firstRehearsalUnpaid).
+// "ראשונה" נקבעת לפי תאריך (בלי תאריך — אחרונה; בשוויון — לפי סדר ההכנסה), ולא לפי סדר ההקלדה.
+// flags = הטופס/ההכנסה (קורא firstRehearsalUnpaid, fittingsUnpaid, ובחישוב-מחדש גם rehearsalNoSingleFloor).
+const rehearsalUnpaidIds = (sessions, flags = {}) => {
   const list = Array.isArray(sessions) ? sessions : []
-  const single = countRehearsals(list) === 1
+  const ids = new Set()
+  if (flags.fittingsUnpaid) list.forEach(s => { if (s.type === 'מדידות') ids.add(s.id) })
+  if (flags.firstRehearsalUnpaid) {
+    const reh = list.map((s, i) => ({ s, i })).filter(x => x.s.type === 'חזרות')
+      .sort((a, b) => String(a.s.date || '9999-99-99').localeCompare(String(b.s.date || '9999-99-99')) || a.i - b.i)
+    if (reh.length) ids.add(reh[0].s.id)
+  }
+  return ids
+}
+const recomputeRehearsals = (sessions, flags = {}) => {
+  const list = Array.isArray(sessions) ? sessions : []
+  const single = countRehearsals(list) === 1 && !flags.rehearsalNoSingleFloor
+  const unpaidIds = rehearsalUnpaidIds(list, flags)
   return list.map(s => {
     if (isRehearsalType(s) && !s.manualMode) {
+      if (unpaidIds.has(s.id)) return { ...s, amount: 0, unpaidByContract: true }
       const calc = computeRehearsalAmount(s.hours, s.photoDayRateUsed, s.pct12Used, s.pct3plusUsed, single)
-      return { ...s, amount: calc.total }
+      const { unpaidByContract, ...rest } = s
+      return { ...rest, amount: calc.total }
     }
     return s
   })
@@ -75,7 +92,8 @@ const COMMERCIAL_PLATFORMS = ['אינסטגרם','טיקטוק','יוטיוב','
 
 const EMPTY_INCOME = {
   name: '', amount: '', expectedDate: '', notes: '', accountId: '',
-  contractSignedDate: '', paymentTerms: '',   // תאריך חתימת חוזה ותנאי תשלום (למשל "שוטף + 30") — ממולאים גם מסריקת חוזה
+  contractSignedDate: '', paymentTerms: '',
+  fridayBaseHours: '', firstRehearsalUnpaid: false, fittingsUnpaid: false, termOverrides: {}, rehearsalNoSingleFloor: false,   // תנאי חוזה: אורך יום שישי; חזרה ראשונה / מדידות ללא תשלום   // תאריך חתימת חוזה ותנאי תשלום (למשל "שוטף + 30") — ממולאים גם מסריקת חוזה
   sessions: [], scheduledPayments: [], plannedShootDates: [], agentCommission: false, addVat: false, invoiceSent: false, invoiceFile: null, invoiceFileName: null,
   owner: 'tomer',
   projectType: 'film',
@@ -194,6 +212,7 @@ const formatSessionDetail = (ws) => {
     if (ws.rehearsalLocation) parts.push(`📍 ${ws.rehearsalLocation}`)
     if (timeStr) parts.push(timeStr)
     if (ws.hours != null && ws.hours !== '') parts.push(`${ws.hours} שעות`)
+    if (ws.unpaidByContract) parts.push('ללא תשלום לפי החוזה')
 
     return parts.length > 0 ? parts.join(' · ') : '—'
   }
@@ -410,6 +429,7 @@ export default function IncomePage() {
   const [dragOver, setDragOver] = useState(false)
   const [contractFile, setContractFile] = useState(null) // { dataUrl, fileName } — לתצוגת התווית בלבד
   const [scanReview, setScanReview] = useState(null)     // { result, fileName, projectType } — מסך אישור אחרי סריקת חוזה
+  const [scanChoices, setScanChoices] = useState({})     // בחירת המשתמש במסך האישור: { firstRehearsalUnpaid, fittingsUnpaid } = 'contract' | 'other'
   const [uploadingFile, setUploadingFile] = useState(false) // העלאת קובץ מצורף לענן בתהליך
 
   const contractInputRef = useRef(null)
@@ -445,6 +465,7 @@ export default function IncomePage() {
       }
       // לא ממלאים את הטופס ישר: מציגים מסך אישור עם כל תנאי שנקרא (וציטוט מהחוזה) — ורק אחרי אישור המשתמש
       // התנאים נכנסים לטופס (ראה confirmScanReview).
+      setScanChoices({})
       setScanReview({ result, fileName: file.name, projectType: form.projectType })
     } catch (err) {
       alert('שגיאה: ' + (err.message || err) + keptNote)
@@ -463,6 +484,9 @@ export default function IncomePage() {
     updateFutureIncome(itemId, { files: next })
   }
 
+  // בחירה נוכחית לתנאי "ללא תשלום": מה שנבחר במסך, ובלי בחירה — לפי החלטה קודמת שלך בהכנסה (אם ביטלת ידנית), אחרת לפי החוזה.
+  const scanChoiceFor = (k) => scanChoices[k] || ((form.termOverrides || {})[k] && !form[k] ? 'other' : 'contract')
+
   // אישור מסך הבדיקה אחרי סריקת חוזה — רק עכשיו התנאים נכנסים לטופס.
   const confirmScanReview = () => {
     if (!scanReview) return
@@ -471,7 +495,7 @@ export default function IncomePage() {
     const live = isEdit ? useStore.getState().futureIncome.find(f => f.id === modal.item.id) : null
     // בעריכה פעימות/ימי צילום נשמרים ישר במאגר — לכן בודקים "האם כבר קיימים" מול המאגר ולא מול העותק הישן שבטופס
     const base = isEdit ? { ...form, scheduledPayments: live?.scheduledPayments || [], plannedShootDates: live?.plannedShootDates || [] } : form
-    const updated = applyScanResult(base, result, projectType, { platforms: COMMERCIAL_PLATFORMS })
+    const updated = applyScanResult(base, result, projectType, { platforms: COMMERCIAL_PLATFORMS, choices: { firstRehearsalUnpaid: scanChoiceFor('firstRehearsalUnpaid'), fittingsUnpaid: scanChoiceFor('fittingsUnpaid') } })
     setForm(updated)
     if (isEdit) {
       const patch = {}
@@ -603,6 +627,11 @@ export default function IncomePage() {
       expectedDate: item.expectedDate || '',
       contractSignedDate: item.contractSignedDate || '',
       paymentTerms: item.paymentTerms || '',
+      fridayBaseHours: item.fridayBaseHours ?? '',
+      firstRehearsalUnpaid: !!item.firstRehearsalUnpaid,
+      fittingsUnpaid: !!item.fittingsUnpaid,
+      termOverrides: (item.termOverrides && typeof item.termOverrides === 'object') ? item.termOverrides : {},
+      rehearsalNoSingleFloor: !!item.rehearsalNoSingleFloor,
       sessions,
       owner: item.owner || '',
       projectType: item.projectType || 'film',
@@ -756,8 +785,10 @@ export default function IncomePage() {
       const useTravel = !!newSess.useTravelForCalc && hasTravel
       const hoursForCalc = useTravel ? travelH : shootH
       const rate = Number(form.photoDayRate) || 0
-      const tiers = form.overtimeTiers || DEFAULT_OT_TIERS
-      const calc = computePhotoDayAmount(hoursForCalc, rate, tiers, photoDayOpts)
+      // תנאי היום לפי התאריך: ביום שישי — אורך יום שישי מהחוזה (אם נקבע), והמדרגות זזות בהתאם
+      const terms = photoDayTermsForDate({ date: newSess.date, baseHours: photoDayOpts.baseHours, fridayBaseHours: form.fridayBaseHours, hourlyRate: photoDayOpts.hourlyRate, tiers: form.overtimeTiers || DEFAULT_OT_TIERS })
+      const tiers = terms.tiers
+      const calc = computePhotoDayAmount(hoursForCalc, rate, tiers, { baseHours: terms.baseHours, hourlyRate: terms.hourlyRate })
       const finalAmt = newSess.manualMode ? (Number(newSess.manualAmount) || 0) : calc.total
       if (finalAmt < 0) return null
       if (finalAmt === 0 && !newSess.manualMode) return null
@@ -778,6 +809,7 @@ export default function IncomePage() {
         tiersUsed: tiers,
         // תמונת מצב של תנאי החוזה ושל החישוב עצמו — כדי שאפשר יהיה להוכיח כל יום מול הסוכנות
         baseHoursUsed: calc.baseHours,
+        fridayApplied: terms.friday,
         hourlyRateUsed: photoDayOpts.hourlyRate ?? null,
         hoursForCalc: calc.hours,
         breakdown: newSess.manualMode ? null : calc.breakdown,
@@ -799,15 +831,19 @@ export default function IncomePage() {
       const h = newSess.hours !== '' ? Number(newSess.hours) : autoH
       const rate = Number(form.photoDayRate) || 0
       // האם זה יהיה רישום החזרה/מדידה היחיד בפרויקט (חוץ מהנערך כרגע) → רצפת 30%. נספרות יחד.
-      const willBeSingle = (form.sessions || []).filter(s => (s.type === 'חזרות' || s.type === 'מדידות') && s.id !== editingSessId).length === 0
+      const willBeSingle = !form.rehearsalNoSingleFloor && (form.sessions || []).filter(s => (s.type === 'חזרות' || s.type === 'מדידות') && s.id !== editingSessId).length === 0
       const calc = computeRehearsalAmount(h, rate, form.rehearsalPct12, form.rehearsalPct3plus, willBeSingle)
-      const finalAmt = newSess.manualMode ? (Number(newSess.manualAmount) || 0) : calc.total
+      // לפי החוזה: חזרה ראשונה / מדידות ללא תשלום → הסכום 0 כברירת מחדל (אלא אם בוחרים "סכום ידני")
+      const others = (form.sessions || []).filter(s => s.id !== editingSessId)
+      const unpaid = !newSess.manualMode && rehearsalUnpaidIds([...others, { id, type: t, date: newSess.date || null }], form).has(id)
+      const finalAmt = newSess.manualMode ? (Number(newSess.manualAmount) || 0) : (unpaid ? 0 : calc.total)
       if (finalAmt < 0) return null
-      if (finalAmt === 0 && !newSess.manualMode) return null
+      if (finalAmt === 0 && !newSess.manualMode && !unpaid) return null
       return {
         id,
         type: t,
         date: newSess.date || null,
+        ...(unpaid ? { unpaidByContract: true } : {}),
         shootStart: newSess.shootStart || null,
         shootEnd: newSess.shootEnd || null,
         hours: roundUpQuarter(h),
@@ -993,7 +1029,7 @@ export default function IncomePage() {
     const base = form.sessions || []
     const sessions = recomputeRehearsals(editingSessId
       ? base.map(w => w.id === editingSessId ? sess : w)
-      : [...base, sess])
+      : [...base, sess], form)
     if (!editingSessId) playKaching()
     const totalAmount = sessions.reduce((s, w) => s + (w.amount || 0), 0)
     // מסחרי: לא לדרוס את הסכום הקבוע עם סכום הרישומים (שהוא 0)
@@ -1077,7 +1113,7 @@ export default function IncomePage() {
   }
   const removeSessFromForm = (id) => {
     // אחרי מחיקה ייתכן שנשארה חזרה/מדידה בודדת → recompute מחזיר אותה ל-30%
-    const sessions = recomputeRehearsals((form.sessions || []).filter(w => w.id !== id))
+    const sessions = recomputeRehearsals((form.sessions || []).filter(w => w.id !== id), form)
     const totalAmount = sessions.reduce((s, w) => s + (w.amount || 0), 0)
     setForm(f => ({ ...f, sessions, ...(form.projectType === 'commercial' ? {} : { amount: totalAmount }) }))
     // שמירה מיידית לענן במצב עריכה
@@ -1097,6 +1133,7 @@ export default function IncomePage() {
   // חזרה/מדידה בודדת בפרויקט מקבלת רצפת 30%. ההערה מוצגת רק כשתוספת רישום *תקטין* את הסכום (עד שעתיים).
   const isRehearsalSingleBonus = (ws) => {
     if (!isRehearsalType(ws) || ws.manualMode) return false
+    if (form.rehearsalNoSingleFloor) return false
     if (countRehearsals(form.sessions) !== 1) return false
     const p12 = (Number(ws.pct12Used) || 15) / 100
     const p3  = (Number(ws.pct3plusUsed) || 30) / 100
@@ -1113,7 +1150,7 @@ export default function IncomePage() {
         ? sessions.map(w => w.id === editingSessId ? pending : w)
         : [...sessions, pending]
     }
-    sessions = recomputeRehearsals(sessions)
+    sessions = recomputeRehearsals(sessions, form)
     const totalFromSessions = sessions.reduce((s, w) => s + (w.amount || 0), 0)
     // מסחרי: הסכום קבוע מראש, לא מחושב מהרישומים (רישומים הם תיעוד בלבד)
     const finalAmount = form.projectType === 'commercial'
@@ -1219,6 +1256,8 @@ export default function IncomePage() {
   }
 
   const set = (k, v) => setForm(f => ({ ...f, [k]: v }))
+  // שינוי ידני של תנאי חוזה (חזרה ראשונה / מדידות ללא תשלום): נשמר כהחלטה שלך — סריקה חוזרת לא תדרוס אותו
+  const setTerm = (k, v) => setForm(f => ({ ...f, [k]: v, termOverrides: { ...(f.termOverrides || {}), [k]: true } }))
 
   // ── Work log ──
   const openWorkLog  = (item, e) => { e.stopPropagation(); setWorkModal({ item }); setSessForm(EMPTY_SESSION) }
@@ -2132,6 +2171,35 @@ export default function IncomePage() {
                     </div>
                   )
                 })()}
+                <Field label="שעות ביום שישי (לפי החוזה)" hint="ריק = אותן שעות כמו שאר הימים. כשמזינים יום צילום בתאריך של יום שישי — החישוב עובר לשעות האלה אוטומטית">
+                  <Input type="number" value={form.fridayBaseHours} onChange={v => set('fridayBaseHours', v)} placeholder="זהה לשאר הימים" />
+                </Field>
+                {Number(form.fridayBaseHours) > 0 && Number(form.photoDayRate) > 0 && Number(form.fridayBaseHours) !== photoDayOpts.baseHours && (
+                  <p className="text-[11px] text-indigo-700 -mt-2 mb-2">
+                    ביום שישי: יום בסיס של {Number(form.fridayBaseHours)} שעות, שעות נוספות מהשעה ה-{Number(form.fridayBaseHours) + 1}
+                    {photoDayOpts.hourlyRate == null ? ` · ערך שעה ${formatILS(Number(form.photoDayRate) / Number(form.fridayBaseHours), { maximumFractionDigits: 2 })}` : ''}
+                  </p>
+                )}
+                <div className="space-y-1 mb-3">
+                  <label className="flex items-center gap-2 text-xs text-gray-700">
+                    <input type="checkbox" checked={!!form.firstRehearsalUnpaid} onChange={e => setTerm('firstRehearsalUnpaid', e.target.checked)} />
+                    חזרה ראשונה ללא תשלום (לפי החוזה)
+                  </label>
+                  <label className="flex items-center gap-2 text-xs text-gray-700">
+                    <input type="checkbox" checked={!!form.fittingsUnpaid} onChange={e => setTerm('fittingsUnpaid', e.target.checked)} />
+                    מדידות ללא תשלום (לפי החוזה)
+                  </label>
+                  <label className="flex items-center gap-2 text-xs text-gray-700">
+                    <input type="checkbox" checked={!!form.rehearsalNoSingleFloor} onChange={e => set('rehearsalNoSingleFloor', e.target.checked)} />
+                    בלי רצפה לחזרה בודדת — כל חזרה לפי בלוקים של שעתיים (סוכם)
+                  </label>
+                  {(form.firstRehearsalUnpaid || form.fittingsUnpaid) && (
+                    <p className="text-[11px] text-gray-500">רישום כזה נכנס בסכום 0. כדי לשלם בכל זאת, הפעל ברישום ״סכום ידני״.</p>
+                  )}
+                  {Object.keys(form.termOverrides || {}).length > 0 && (
+                    <p className="text-[11px] text-indigo-700">הבחירה שלך נשמרת — סריקה חדשה של החוזה לא תשנה אותה.</p>
+                  )}
+                </div>
                 <div className="grid grid-cols-2 gap-2">
                   <Field label="% לכל בלוק שעתיים">
                     <Input type="number" value={form.rehearsalPct12} onChange={v => set('rehearsalPct12', v)} placeholder="15" />
@@ -2408,10 +2476,12 @@ export default function IncomePage() {
                 const hasTravel = travelH != null && travelH > 0
                 const useTravel = !!newSess.useTravelForCalc && hasTravel
                 const hoursForCalc = useTravel ? travelH : shootH
-                const tiers = form.overtimeTiers || DEFAULT_OT_TIERS
-                const calc    = computePhotoDayAmount(hoursForCalc, rate, tiers, photoDayOpts)
+                const terms  = photoDayTermsForDate({ date: newSess.date, baseHours: photoDayOpts.baseHours, fridayBaseHours: form.fridayBaseHours, hourlyRate: photoDayOpts.hourlyRate, tiers: form.overtimeTiers || DEFAULT_OT_TIERS })
+                const tiers  = terms.tiers
+                const termOpts = { baseHours: terms.baseHours, hourlyRate: terms.hourlyRate }
+                const calc    = computePhotoDayAmount(hoursForCalc, rate, tiers, termOpts)
                 const altCalc = hasTravel && shootH > 0
-                  ? computePhotoDayAmount(useTravel ? shootH : travelH, rate, tiers, photoDayOpts)
+                  ? computePhotoDayAmount(useTravel ? shootH : travelH, rate, tiers, termOpts)
                   : null
                 const finalAmt = newSess.manualMode ? (Number(newSess.manualAmount) || 0) : calc.total
                 const canAdd = newSess.manualMode ? newSess.manualAmount !== '' : finalAmt > 0
@@ -2507,6 +2577,7 @@ export default function IncomePage() {
                         <p className="text-xs font-semibold text-indigo-700">
                           חישוב {useTravel ? 'כולל נסיעות' : 'לפי שעות צילום'} — {hoursForCalc} שעות
                         </p>
+                        {terms.friday && <p className="text-[11px] text-indigo-500">יום שישי — לפי {terms.baseHours} שעות ביום (לפי החוזה)</p>}
                         {calc.breakdown.map((b, i) => (
                           <div key={i} className="flex justify-between text-xs">
                             <span className="text-gray-500">{b.label}</span>
@@ -2564,13 +2635,16 @@ export default function IncomePage() {
                   ? roundUpQuarter(timeDiffHours(newSess.shootStart, newSess.shootEnd))
                   : 0
                 const h = newSess.hours !== '' ? Number(newSess.hours) : autoH
-                const willBeSingle = (form.sessions || []).filter(s => (s.type === 'חזרות' || s.type === 'מדידות') && s.id !== editingSessId).length === 0
+                const willBeSingle = !form.rehearsalNoSingleFloor && (form.sessions || []).filter(s => (s.type === 'חזרות' || s.type === 'מדידות') && s.id !== editingSessId).length === 0
                 const calc = computeRehearsalAmount(h, rate, form.rehearsalPct12, form.rehearsalPct3plus, willBeSingle)
                 const p12n = (Number(form.rehearsalPct12) || 15) / 100
                 const p3n  = (Number(form.rehearsalPct3plus) || 30) / 100
                 const singleBonusActive = willBeSingle && p3n > Math.ceil(roundUpQuarter(h) / 2) * p12n
-                const finalAmt = newSess.manualMode ? (Number(newSess.manualAmount) || 0) : calc.total
-                const canAdd = newSess.manualMode ? newSess.manualAmount !== '' : finalAmt > 0
+                const candId = editingSessId || '__new__'
+                const othersNow = (form.sessions || []).filter(s => s.id !== editingSessId)
+                const unpaidNow = !newSess.manualMode && rehearsalUnpaidIds([...othersNow, { id: candId, type: newSess.type, date: newSess.date || null }], form).has(candId)
+                const finalAmt = newSess.manualMode ? (Number(newSess.manualAmount) || 0) : (unpaidNow ? 0 : calc.total)
+                const canAdd = newSess.manualMode ? newSess.manualAmount !== '' : (unpaidNow || finalAmt > 0)
                 return (
                   <>
                     <Field label="מיקום">
@@ -2613,11 +2687,16 @@ export default function IncomePage() {
                       <div className="text-xs text-gray-500">
                         תעריף יום צילום: <span className="font-semibold text-gray-700">{formatILS(rate)}</span>
                         {' · '}
-                        בלוק שעתיים: {form.rehearsalPct12 || 15}% · חזרה בודדת: {form.rehearsalPct3plus || 30}%
+                        בלוק שעתיים: {form.rehearsalPct12 || 15}% · {form.rehearsalNoSingleFloor ? 'בלי רצפה לחזרה בודדת' : `חזרה בודדת: ${form.rehearsalPct3plus || 30}%`}
                       </div>
                     )}
 
-                    {!newSess.manualMode && h > 0 && rate > 0 && (
+                    {unpaidNow && (
+                      <div className="bg-emerald-50 rounded-lg px-3 py-2 text-xs text-emerald-800">
+                        ללא תשלום לפי החוזה — הסכום 0 (הרישום נשמר לתיעוד). כדי לשלם בכל זאת, סמן ״סכום ידני״ למטה.
+                      </div>
+                    )}
+                    {!newSess.manualMode && !unpaidNow && h > 0 && rate > 0 && (
                       <div className="bg-white rounded-lg p-2 space-y-1">
                         {calc.breakdown.map((b, i) => (
                           <div key={i} className="flex justify-between text-xs">
@@ -3328,8 +3407,9 @@ export default function IncomePage() {
 
       {/* ── מסך אישור אחרי סריקת חוזה: כל תנאי שנקרא, מאיפה הוא, והציטוט — לפני שמשהו נכנס לטופס ── */}
       {scanReview && (() => {
-        const review = buildScanReview(scanReview.result, scanReview.projectType, form, { hasSessions: (form.sessions || []).length > 0 })
+        const review = buildScanReview(scanReview.result, scanReview.projectType, form, { hasSessions: (form.sessions || []).length > 0, hasRehearsals: (form.sessions || []).some(s => s.type === 'חזרות' || s.type === 'מדידות'), choices: { firstRehearsalUnpaid: scanChoiceFor('firstRehearsalUnpaid'), fittingsUnpaid: scanChoiceFor('fittingsUnpaid') } })
         const BADGES = {
+          agreed:   ['סוכם אחרת', 'bg-indigo-100 text-indigo-700'],
           contract: ['מהחוזה', 'bg-green-100 text-green-700'],
           default:  ['ברירת מחדל שח״ם', 'bg-gray-100 text-gray-500'],
           inferred: ['הוסק', 'bg-amber-100 text-amber-700'],
@@ -3362,6 +3442,14 @@ export default function IncomePage() {
                       <p className="text-sm font-bold text-gray-800 break-words whitespace-pre-line">{r.value}</p>
                       {r.note && <p className="text-[11px] text-amber-600">{r.note}</p>}
                       {r.quote && <p className="text-[11px] text-gray-400 italic leading-snug">״{r.quote}״</p>}
+                      {(r.key === 'firstRehearsalUnpaid' || r.key === 'fittingsUnpaid') && (
+                        <div className="flex gap-1.5 pt-1">
+                          {[['contract', 'לפי החוזה — ללא תשלום'], ['other', 'סוכם אחרת — בתשלום']].map(([val, txt]) => (
+                            <button key={val} type="button" onClick={() => setScanChoices(c => ({ ...c, [r.key]: val }))}
+                              className={`flex-1 text-[11px] font-semibold rounded-lg py-1.5 border ${scanChoiceFor(r.key) === val ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-gray-600 border-gray-200'}`}>{txt}</button>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )
                 })}

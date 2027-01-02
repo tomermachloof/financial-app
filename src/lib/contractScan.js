@@ -101,6 +101,8 @@ const SIMPLE_FIELDS = {
 // בונה את מסך האישור: שורות (ערך + מקור + ציטוט), אזהרות ודוגמאות חישוב
 export const buildScanReview = (result = {}, projectType = 'film', current = {}, opts = {}) => {
   const cites = result.citations && typeof result.citations === 'object' ? result.citations : {}
+  // choices = בחירת המשתמש במסך האישור לכל תנאי "ללא תשלום": 'contract' (לפי הכתוב) או 'other' (סוכם אחרת — בתשלום)
+  const ch = opts.choices || {}
   const rows = [], warnings = [], samples = []
   const row = (key, label, value, source, extra = {}) => rows.push({ key, label, value, source, quote: cites[key] || null, ...extra })
 
@@ -119,7 +121,11 @@ export const buildScanReview = (result = {}, projectType = 'film', current = {},
     row('overtimeTiers', 'מדרגות שעות נוספות', describeTiers(T.tiers), T.tiersSource,
       T.tiersSource === 'default' && T.baseHours !== STANDARD_BASE_HOURS ? { note: `מדרגות שח״ם שהוזזו ל-${fmtN(T.baseHours)} שעות יום` } : {})
     row('rehearsalPct12', 'חזרה/מדידה — לכל בלוק שעתיים', `${T.rehearsalPct12}%`, T.rehearsalPct12Source)
-    row('rehearsalPct3plus', 'חזרה/מדידה בודדת בפרויקט', `${T.rehearsalPct3plus}%`, T.rehearsalPct3plusSource)
+    if (result.firstRehearsalUnpaid === true && ch.firstRehearsalUnpaid === 'other') {
+      row('rehearsalPct3plus', 'חזרה/מדידה בודדת בפרויקט', 'ללא רצפה — כל חזרה לפי בלוקים של שעתיים (סוכם)', 'agreed')
+    } else {
+      row('rehearsalPct3plus', 'חזרה/מדידה בודדת בפרויקט', `${T.rehearsalPct3plus}%`, T.rehearsalPct3plusSource)
+    }
     if (Array.isArray(result.scheduledPayments) && result.scheduledPayments.length) {
       row('scheduledPayments', 'לוח תשלומים (פעימות)',
         result.scheduledPayments.map(p => `${money(p.amount)}${p.dueDate ? ' עד ' + p.dueDate : ''}`).join(' · '), 'contract')
@@ -130,6 +136,22 @@ export const buildScanReview = (result = {}, projectType = 'film', current = {},
     if (has(result.expectedDate)) row('expectedDate', 'תאריך תשלום צפוי', result.expectedDate, 'contract')
     if (has(result.contractSignedDate)) row('contractSignedDate', 'תאריך חתימת חוזה', result.contractSignedDate, 'contract')
     if (has(result.paymentTerms) && String(result.paymentTerms).trim()) row('paymentTerms', 'תנאי תשלום', String(result.paymentTerms).trim(), 'contract')
+    // תנאי חוזה שמשנים את החישוב: אורך יום שישי, וחזרה ראשונה / מדידות ללא תשלום (רק אם כתוב במפורש)
+    if (pos(result.fridayBaseHours)) row('fridayBaseHours', 'שעות ביום שישי', `${fmtN(result.fridayBaseHours)} שעות`, 'contract')
+    if (result.firstRehearsalUnpaid === true) {
+      if (ch.firstRehearsalUnpaid === 'other') row('firstRehearsalUnpaid', 'חזרה ראשונה', 'בתשלום — סוכם אחרת מהחוזה', 'agreed', { note: 'החוזה הכתוב קובע ללא תשלום. לפי בחירתך כל החזרות ישולמו בבלוקים של שעתיים (שח״ם).' })
+      else row('firstRehearsalUnpaid', 'חזרה ראשונה', 'ללא תשלום', 'contract')
+    }
+    if (result.fittingsUnpaid === true) {
+      if (ch.fittingsUnpaid === 'other') row('fittingsUnpaid', 'מדידות', 'בתשלום — סוכם אחרת מהחוזה', 'agreed', { note: 'החוזה הכתוב קובע ללא תשלום. לפי בחירתך המדידות ישולמו כמו חזרה.' })
+      else row('fittingsUnpaid', 'מדידות', 'ללא תשלום', 'contract')
+    }
+    if (opts.hasRehearsals) {
+      const unpaidApplies = (result.firstRehearsalUnpaid === true && ch.firstRehearsalUnpaid !== 'other') || (result.fittingsUnpaid === true && ch.fittingsUnpaid !== 'other')
+      const paidApplies = (result.firstRehearsalUnpaid === true && ch.firstRehearsalUnpaid === 'other') || (result.fittingsUnpaid === true && ch.fittingsUnpaid === 'other')
+      if (unpaidApplies) warnings.push('יש כבר חזרות/מדידות רשומות בפרויקט — לפי החוזה הן ייחשבו ללא תשלום (הסכום שלהן יתאפס בשמירה).')
+      if (paidApplies) warnings.push('יש כבר חזרות/מדידות רשומות בפרויקט — לפי בחירתך הן יחושבו מחדש בתשלום (הסכום שלהן יתעדכן בשמירה).')
+    }
     validateTiers(T.tiers, T.baseHours).forEach(w => warnings.push(w))
     if (result.agentCommission || result.addVat) {
       warnings.push(`החוזה מזכיר ${[result.agentCommission ? 'עמלת סוכן' : null, result.addVat ? 'מע״מ' : null].filter(Boolean).join(' ו')} — לא מולא אוטומטית; סמן ידנית בטופס אם רלוונטי.`)
@@ -166,7 +188,7 @@ export const buildScanReview = (result = {}, projectType = 'film', current = {},
 
 // ── החלת תוצאת הסריקה על הטופס (אחרי אישור המשתמש) ──
 // מחזיר טופס חדש. שדות שלא הוחזרו (null) לא נוגעים — נשארים כפי שהם (ברירת מחדל שח"ם / מה שהוזן).
-export const applyScanResult = (prev, result, projectType, { platforms = [], now = Date.now() } = {}) => {
+export const applyScanResult = (prev, result, projectType, { platforms = [], now = Date.now(), choices = {} } = {}) => {
   const u = { ...prev }
   if (has(result.name)) u.name = result.name
   if (result.amount != null && num(result.amount) != null) u.amount = result.amount
@@ -183,6 +205,23 @@ export const applyScanResult = (prev, result, projectType, { platforms = [], now
     u.baseHours = T.baseHours
     u.overtimeTiers = T.tiers
     if (T.hourly) u.overtimeHourlyRate = T.hourly
+    // תנאים שמשנים את החישוב — רק משרת סריקה חדש (scanVersion 2) ורק כשהחוזה כותב זאת במפורש
+    if (result.scanVersion === 2) {
+      if (pos(result.fridayBaseHours)) u.fridayBaseHours = Number(result.fridayBaseHours)
+      // חזרה ראשונה / מדידות ללא תשלום: החלטת המשתמש גוברת על החוזה הכתוב ונשמרת בהכנסה (termOverrides).
+      // סריקה חוזרת לעולם לא דורסת החלטה קיימת, אלא אם המשתמש בחר אחרת במסך האישור.
+      const ov = { ...(prev.termOverrides && typeof prev.termOverrides === 'object' ? prev.termOverrides : {}) }
+      ;['firstRehearsalUnpaid', 'fittingsUnpaid'].forEach(k => {
+        if (result[k] !== true) return
+        const choice = choices[k]
+        if (choice === 'other') { u[k] = false; ov[k] = true }
+        else if (choice === 'contract') { u[k] = true; delete ov[k] }
+        else if (!ov[k]) u[k] = true
+      })
+      // "סוכם אחרת" לחזרה הראשונה: כל החזרות לפי בלוקים של שעתיים, בלי רצפת 30% לחזרה בודדת
+      if (result.firstRehearsalUnpaid === true && choices.firstRehearsalUnpaid === 'other') u.rehearsalNoSingleFloor = true
+      if (Object.keys(ov).length || prev.termOverrides) u.termOverrides = ov
+    }
     if (T.rehearsalPct12Source === 'contract') u.rehearsalPct12 = T.rehearsalPct12
     if (T.rehearsalPct3plusSource === 'contract') u.rehearsalPct3plus = T.rehearsalPct3plus
   }
