@@ -15,6 +15,7 @@ import useStore from '../store/useStore'
 export const isInlineBody = (s) => typeof s === 'string' && s.startsWith('data:')
 const rowId = (id) => `file_${id}`
 const UPLOAD_TIMEOUT_MS = 30000
+const MIGRATE_UPLOAD_TIMEOUT_MS = 90000   // העברה ברקע: קובץ גדול ברשת סלולרית — אבל לעולם לא תקועים לנצח
 
 const withTimeout = (p, ms) => new Promise((resolve, reject) => {
   const t = setTimeout(() => reject(new Error('timeout')), ms)
@@ -166,7 +167,7 @@ export async function migrateIncomeFilesToCloud(onProgress, { restorePoint: want
   let done = 0
   const tryUpload = async (id, dataUrl, fileName, label) => {
     let ok = false
-    try { ok = await uploadFileBody(id, { dataUrl, fileName }) } catch (e) { report.failures.push(`${label}: ${e?.message || e}`) }
+    try { ok = await withTimeout(uploadFileBody(id, { dataUrl, fileName }), MIGRATE_UPLOAD_TIMEOUT_MS) } catch (e) { report.failures.push(`${label}: ${e?.message || e}`) }
     if (ok) { report.moved++; report.bytes += dataUrl.length; cachePut(id, dataUrl) }
     else { report.failed++; if (!report.failures.some(x => x.startsWith(label))) report.failures.push(`${label}: ההשוואה בענן נכשלה`) }
     done++; onProgress?.(done, total)
@@ -240,7 +241,7 @@ export async function migrateLoanDocsToCloud() {
       if (!isInlineBody(d.dataURL)) continue
       const id = d.id || `loandoc_${loan.id}_${hashStr((d.name || '') + '|' + (d.uploadedAt || '') + '|' + d.dataURL.length)}`
       let ok = false
-      try { ok = await uploadFileBody(id, { dataUrl: d.dataURL, fileName: d.name }) } catch (e) { report.failures.push(String(e?.message || e)) }
+      try { ok = await withTimeout(uploadFileBody(id, { dataUrl: d.dataURL, fileName: d.name }), MIGRATE_UPLOAD_TIMEOUT_MS) } catch (e) { report.failures.push(String(e?.message || e)) }
       if (ok) { moved.set(d.dataURL, id); cachePut(id, d.dataURL); report.moved++ } else report.failed++
     }
     if (!moved.size) continue
@@ -288,26 +289,45 @@ export function openInNewTab(entry) {
 // בייט-לבייט לפני שהוא יוצא מהנתונים. כשל (רשת וכו') → מנסה שוב בהמתנה הולכת וגדלה (עד חצי שעה). שום קובץ לא הולך לאיבוד.
 let autoStarted = false
 let running = false
+let runningSince = 0
 let failures = 0
 let nextAllowedAt = 0
 const pendingCount = () => {
   const s = useStore.getState()
   return countInlineFiles(s.futureIncome).count + countInlineLoanDocs(s.loans).count
 }
+// רישום אבחון שקט בענן (שורה קטנה אחת) — רק כשיש קבצים שממתינים להעברה. לא מוצג למשתמש; נועד לאבחון מרחוק.
+async function reportDiag(info) {
+  try {
+    await supabase.from('app_state').upsert({
+      id: 'diag_filemig', state: { kind: 'diag' },
+      state_v2: { at: new Date().toISOString(), online: typeof navigator !== 'undefined' ? navigator.onLine : null, ua: typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 90) : '', ...info },
+      updated_at: new Date().toISOString(),
+    }, { onConflict: 'id' })
+  } catch { /* אבחון בלבד */ }
+}
+// הערה: בכוונה אין כאן המתנה/דילוג בגלל שמירה פעילה של המצב הראשי. עם נתונים של 5MB שמירה נמשכת שניות, ויש שמירות
+// כמעט כל הזמן — והדילוג גרם לכך שההעברה לא רצה לעולם. העלאת קובץ וכתיבת המצב הראשי אינן תלויות זו בזו.
 async function tick() {
+  if (running && Date.now() - runningSince > 10 * 60000) running = false   // הגנה: ריצה תקועה לא חוסמת לנצח
   if (running || Date.now() < nextAllowedAt) return
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return
-  if (typeof window !== 'undefined' && window.__isSaveInFlight?.()) return
-  if (!pendingCount()) { failures = 0; return }
+  const pending = pendingCount()
+  if (!pending) { failures = 0; return }
   running = true
+  runningSince = Date.now()
+  reportDiag({ stage: 'start', pending })
   try {
-    await migrateIncomeFilesToCloud()
-    await migrateLoanDocsToCloud()
-    if (pendingCount()) { failures++; nextAllowedAt = Date.now() + Math.min(30, 2 ** failures) * 60000 } else failures = 0
+    const r1 = await migrateIncomeFilesToCloud()
+    const r2 = await migrateLoanDocsToCloud()
+    const left = pendingCount()
+    if (left) { failures++; nextAllowedAt = Date.now() + Math.min(30, 2 ** failures) * 60000 } else failures = 0
+    reportDiag({ stage: 'done', pending: left, moved: r1.moved + r2.moved, failed: r1.failed + r2.failed, failures: [...r1.failures, ...r2.failures].slice(0, 5) })
   } catch (e) {
     console.warn('[cloudFiles] auto-migration error:', e?.message || e)
     failures++
     nextAllowedAt = Date.now() + Math.min(30, 2 ** failures) * 60000
+    reportDiag({ stage: 'error', message: String(e?.message || e).slice(0, 200) })
   } finally { running = false }
 }
 export function startAutoFileMigration() {
