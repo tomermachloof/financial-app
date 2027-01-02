@@ -12,6 +12,7 @@ import { exportIncomeReport, buildReportSummaryText, projectStartDate } from '..
 import {
   DEFAULT_OT_TIERS, STANDARD_BASE_HOURS, roundUpQuarter, timeDiffHours,
   computePhotoDayAmount, computeRehearsalAmount, shiftTiers, validateTiers, describePhotoDayCalc, photoDayTermsForDate,
+  applyCommercialDays, commercialTermsFrom, commercialShootDaysUsed, commercialExtrasSummary, commercialSessionHours, isCommercialShootType,
 } from '../lib/payCalc'
 import { calcDistanceFromHome } from '../lib/distanceCalc'
 import { analyzeContractDoc } from '../lib/analyzeContractDoc'
@@ -87,6 +88,11 @@ const recomputeRehearsals = (sessions, flags = {}) => {
   })
 }
 
+// מסחרי: תוספות לפי חוזה (שעות חורגות, ימים מעבר למכסה) — נשמרות ברישומים כתמונת מצב, כמו בחזרות.
+// בלי תנאי חוזה בהכנסה (או בפרויקט שאינו מסחרי) — הרישומים נשארים בדיוק כמות שהם.
+const recomputeCommercial = (sessions, f) =>
+  f && f.projectType === 'commercial' ? applyCommercialDays(sessions, commercialTermsFrom(f)) : sessions
+
 // תוויות הפלטפורמות לפרויקט מסחרי — משותף לתצוגת התיבות ולמיפוי סריקת החוזה
 const COMMERCIAL_PLATFORMS = ['אינסטגרם','טיקטוק','יוטיוב','פייסבוק','טלוויזיה','רדיו','שילוט חוצות','אתר אינטרנט','הגעה לאירוע','אחר']
 
@@ -117,6 +123,9 @@ const EMPTY_INCOME = {
   commercialPlatformList: [],
   commercialPlatformOther: '',
   commercialShootDaysContract: '',
+  commercialDayHours: '',        // אורך יום עבודה לפי החוזה (שעות) — מעבר לו משלמים שעה חורגת
+  commercialOvertimeRate: '',    // תוספת לשעה חורגת (₪ לפני מע״מ)
+  commercialExtraDayRate: '',    // תוספת ליום עבודה מעבר למכסה (₪ לפני מע״מ)
   // ── Dubbing fields ──
   dubbingProductionType: 'major',
   dubbingFirstHourRate: 300,
@@ -240,6 +249,7 @@ const formatSessionDetail = (ws) => {
   if (COMMERCIAL_TYPE_LABELS[ws.type]) {
     const parts = []
     if (timeStr) parts.push(timeStr)
+    if (isCommercialShootType(ws.type)) { const h = commercialSessionHours(ws); if (h) parts.push(`${h} שעות`) }
     if (ws.commercialNote) parts.push(ws.commercialNote)
 
     return parts.length > 0 ? parts.join(' · ') : COMMERCIAL_TYPE_LABELS[ws.type]
@@ -652,6 +662,9 @@ export default function IncomePage() {
         : (item.commercialPlatform && item.commercialPlatform !== '__multi__' ? [item.commercialPlatform] : []),
       commercialPlatformOther: item.commercialPlatformOther || '',
       commercialShootDaysContract: item.commercialShootDaysContract ?? '',
+      commercialDayHours: item.commercialDayHours ?? '',
+      commercialOvertimeRate: item.commercialOvertimeRate ?? '',
+      commercialExtraDayRate: item.commercialExtraDayRate ?? '',
       dubbingTrailerFee: item.dubbingTrailerFee ?? 200,
       dubbingFilmHourRate: item.dubbingFilmHourRate ?? 166,
       lectureEventType: item.lectureEventType ?? '',
@@ -770,6 +783,7 @@ export default function IncomePage() {
         id,
         type: t,
         date: newSess.date || null,
+        ...(isCommercialShootType(t) ? { pickupTime: newSess.pickupTime || null } : {}),
         shootStart: newSess.shootStart || null,
         shootEnd: newSess.shootEnd || null,
         setLocation: newSess.setLocation || null,
@@ -1027,9 +1041,9 @@ export default function IncomePage() {
     const sess = buildSessionFromNewSess(editingSessId)
     if (!sess) return
     const base = form.sessions || []
-    const sessions = recomputeRehearsals(editingSessId
+    const sessions = recomputeCommercial(recomputeRehearsals(editingSessId
       ? base.map(w => w.id === editingSessId ? sess : w)
-      : [...base, sess], form)
+      : [...base, sess], form), form)
     if (!editingSessId) playKaching()
     const totalAmount = sessions.reduce((s, w) => s + (w.amount || 0), 0)
     // מסחרי: לא לדרוס את הסכום הקבוע עם סכום הרישומים (שהוא 0)
@@ -1113,7 +1127,7 @@ export default function IncomePage() {
   }
   const removeSessFromForm = (id) => {
     // אחרי מחיקה ייתכן שנשארה חזרה/מדידה בודדת → recompute מחזיר אותה ל-30%
-    const sessions = recomputeRehearsals((form.sessions || []).filter(w => w.id !== id), form)
+    const sessions = recomputeCommercial(recomputeRehearsals((form.sessions || []).filter(w => w.id !== id), form), form)
     const totalAmount = sessions.reduce((s, w) => s + (w.amount || 0), 0)
     setForm(f => ({ ...f, sessions, ...(form.projectType === 'commercial' ? {} : { amount: totalAmount }) }))
     // שמירה מיידית לענן במצב עריכה
@@ -1150,7 +1164,7 @@ export default function IncomePage() {
         ? sessions.map(w => w.id === editingSessId ? pending : w)
         : [...sessions, pending]
     }
-    sessions = recomputeRehearsals(sessions, form)
+    sessions = recomputeCommercial(recomputeRehearsals(sessions, form), form)
     const totalFromSessions = sessions.reduce((s, w) => s + (w.amount || 0), 0)
     // מסחרי: הסכום קבוע מראש, לא מחושב מהרישומים (רישומים הם תיעוד בלבד)
     const finalAmount = form.projectType === 'commercial'
@@ -1323,6 +1337,9 @@ export default function IncomePage() {
       </div>
     )
   }
+
+  // הרישומים כפי שמוצגים בחלון. במסחרי — התוספות מחושבות מחדש לפי התנאים שבטופס, כך ששינוי תנאי מתעדכן מיד
+  const viewSessions = recomputeCommercial(form.sessions || [], form)
 
   return (
     <div className="page-content">
@@ -1838,7 +1855,7 @@ export default function IncomePage() {
                     <Input type="number" value={form.commercialShootDaysContract} onChange={v => set('commercialShootDaysContract', v)} placeholder="0" />
                   </Field>
                   {Number(form.commercialShootDaysContract) > 0 && (() => {
-                    const used = (form.sessions || []).filter(s => s.type === 'צילום').length
+                    const used = commercialShootDaysUsed(form.sessions)
                     const total = Number(form.commercialShootDaysContract)
                     const pct = Math.min(used / total, 1)
                     const isOver = used >= total
@@ -1854,6 +1871,15 @@ export default function IncomePage() {
                       </div>
                     )
                   })()}
+                  <div className="border-t border-orange-200 pt-2 space-y-2">
+                    <p className="text-[11px] font-semibold text-orange-700">תוספות לפי חוזה (אופציונלי)</p>
+                    <div className="grid grid-cols-3 gap-2">
+                      <Field label="שעות ביום"><Input type="number" value={form.commercialDayHours} onChange={v => set('commercialDayHours', v)} placeholder="13" /></Field>
+                      <Field label="₪ לשעה חורגת"><Input type="number" value={form.commercialOvertimeRate} onChange={v => set('commercialOvertimeRate', v)} placeholder="5000" /></Field>
+                      <Field label="₪ ליום נוסף"><Input type="number" value={form.commercialExtraDayRate} onChange={v => set('commercialExtraDayRate', v)} placeholder="25000" /></Field>
+                    </div>
+                    <p className="text-[10px] text-gray-400 leading-snug">הסכומים לפני מע״מ. יום עבודה נמדד מתחילת עבודה (כולל איפור ושיער) עד סיום, בלי נסיעות. ריק = לא מחושב.</p>
+                  </div>
                 </div>
               </>
             ) : form.projectType === 'dubbing' ? (
@@ -2262,9 +2288,9 @@ export default function IncomePage() {
             <p className="text-xs font-semibold text-gray-500">{form.projectType === 'commercial' ? 'תיעוד פעילויות' : form.projectType === 'dubbing' ? 'פירוט הקלטות' : form.projectType === 'lecture' ? 'פירוט הרצאות' : form.projectType === 'other' ? 'פירוט הכנסות' : 'פירוט ימי עבודה'}</p>
 
             {/* Existing sessions */}
-            {(form.sessions || []).length > 0 && (
+            {viewSessions.length > 0 && (
               <div className="divide-y divide-gray-100 rounded-xl border border-gray-100 overflow-hidden mb-2">
-                {(form.sessions || []).map(ws => {
+                {viewSessions.map(ws => {
                   const isBeingEdited = editingSessId === ws.id
                   return (
                     <div key={ws.id} className={isBeingEdited ? 'bg-indigo-50' : 'bg-white'}>
@@ -2279,11 +2305,17 @@ export default function IncomePage() {
                         )}
                         {ws.setLocation && (
                           <p className={`text-xs font-medium ${ws.setIsAboveThreshold ? 'text-orange-500' : 'text-green-600'}`}>
-                            {ws.setIsAboveThreshold ? '🚗' : '📍'} {ws.setLocation} ({ws.setDistanceKm} ק״מ) — {ws.setIsAboveThreshold ? 'מהבית' : 'מהסט'}
+                            {ws.setIsAboveThreshold ? '🚗' : '📍'} {ws.setLocation}{ws.setDistanceKm != null ? ` (${ws.setDistanceKm} ק״מ) — ${ws.setIsAboveThreshold ? 'מהבית' : 'מהסט'}` : ''}
                           </p>
                         )}
                         {ws.overtimeAmt > 0 && (
                           <p className="text-xs text-orange-400">כולל שעות נוספות: {formatILS(ws.overtimeAmt)}</p>
+                        )}
+                        {ws.commercialOvertimeAmount > 0 && (
+                          <p className="text-xs text-orange-600 font-medium">⏱ {ws.commercialDateHours} שעות ביום · חריגה {ws.commercialOvertimeHours} ש׳ = {formatILS(ws.commercialOvertimeAmount)} + מע״מ</p>
+                        )}
+                        {ws.commercialExtraDay && (
+                          <p className="text-xs text-orange-600 font-medium">➕ יום מעבר למכסה{Number(ws.commercialExtraDayAmount) > 0 ? ` = ${formatILS(ws.commercialExtraDayAmount)} + מע״מ` : ''}</p>
                         )}
                         {isRehearsalSingleBonus(ws) && (
                           <p className="text-[11px] text-amber-600 leading-snug">⚠️ חזרה/מדידה בודדת בפרויקט (30%). הוספת רישום חזרה/מדידה נוסף תהפוך אותה ל-15% לכל שעתיים.</p>
@@ -2341,10 +2373,27 @@ export default function IncomePage() {
                   )
                 })}
                 {form.projectType === 'commercial' ? (
-                  <div className="flex justify-between px-3 py-2 bg-orange-50">
-                    <span className="text-xs font-semibold text-orange-700">סה״כ פעילויות</span>
-                    <span className="text-sm font-bold text-orange-700">{(form.sessions || []).length}</span>
-                  </div>
+                  <>
+                    <div className="flex justify-between px-3 py-2 bg-orange-50">
+                      <span className="text-xs font-semibold text-orange-700">סה״כ פעילויות</span>
+                      <span className="text-sm font-bold text-orange-700">{viewSessions.length}</span>
+                    </div>
+                    {(() => {
+                      const ex = commercialExtrasSummary(viewSessions)
+                      if (!(ex.total > 0)) return null
+                      return (
+                        <div className="px-3 py-2 bg-amber-50 space-y-0.5">
+                          <div className="flex justify-between">
+                            <span className="text-xs font-semibold text-amber-800">תוספות לפי חוזה (לפני מע״מ)</span>
+                            <span className="text-sm font-bold text-amber-800">{formatILS(ex.total)}</span>
+                          </div>
+                          {ex.overtimeAmount > 0 && <p className="text-[11px] text-amber-700">שעות חורגות: {ex.overtimeHours} ש׳ = {formatILS(ex.overtimeAmount)}</p>}
+                          {ex.extraDaysAmount > 0 && <p className="text-[11px] text-amber-700">ימים מעבר למכסה: {ex.extraDays} = {formatILS(ex.extraDaysAmount)}</p>}
+                          <p className="text-[10px] text-gray-400">לא נכלל בסכום ההכנסה למעלה</p>
+                        </div>
+                      )
+                    })()}
+                  </>
                 ) : (
                   <div className="flex justify-between px-3 py-2 bg-green-50">
                     <span className="text-xs font-semibold text-green-700">סה״כ</span>
@@ -2865,7 +2914,8 @@ export default function IncomePage() {
 
               {/* ═══ Commercial types ═══ */}
               {form.projectType === 'commercial' && newSess.type !== 'אחר' && (() => {
-                const shootDaysUsed = (form.sessions || []).filter(s => s.type === 'צילום').length
+                const shootDaysUsed = commercialShootDaysUsed(form.sessions)
+                const isCommShoot = isCommercialShootType(newSess.type)
                 const contractDays = Number(form.commercialShootDaysContract) || 0
                 const isCommRehearsal = ['חזרה מסחרי', 'מדידות מסחרי'].includes(newSess.type)
                 return (
@@ -2897,6 +2947,50 @@ export default function IncomePage() {
                         </div>
                       </div>
                     )}
+                    {isCommShoot && (
+                      <div className="bg-white rounded-lg p-2 space-y-2">
+                        <p className="text-xs text-gray-500 font-medium">שעות היום (לחישוב שעות חורגות)</p>
+                        <div className="grid grid-cols-3 gap-2" dir="rtl">
+                          <Field label="איסוף">
+                            <TimePicker value={newSess.pickupTime} onChange={v => setNewSess(s => ({ ...s, pickupTime: v }))} defaultHint="06:00" label="שעת איסוף (לא נספרת)" />
+                          </Field>
+                          <Field label="תחילת עבודה">
+                            <TimePicker
+                              value={newSess.shootStart}
+                              onChange={v => setNewSess(s => ({ ...s, shootStart: v }))}
+                              defaultHint="08:00"
+                              label="תחילת עבודה (כולל איפור ושיער)"
+                              onPicked={() => setTimeout(() => setAutoOpenEnd(true), 150)}
+                            />
+                          </Field>
+                          <Field label="סיום">
+                            <TimePicker
+                              value={newSess.shootEnd}
+                              onChange={v => setNewSess(s => ({ ...s, shootEnd: v }))}
+                              defaultHint={offsetTime(newSess.shootStart, 10) || '18:00'}
+                              label="סיום צילום"
+                              triggerOpen={autoOpenEnd}
+                              onOpenHandled={() => setAutoOpenEnd(false)}
+                            />
+                          </Field>
+                        </div>
+                        <p className="text-[10px] text-gray-400 leading-snug">שעת האיסוף לא נספרת. יום עבודה נמדד מתחילת עבודה (כולל איפור ושיער) עד סיום.</p>
+                        {(() => {
+                          const h = commercialSessionHours(newSess)
+                          if (!h) return null
+                          const cand = { id: editingSessId || '__preview__', type: newSess.type, date: newSess.date || null, shootStart: newSess.shootStart, shootEnd: newSess.shootEnd }
+                          const others = (form.sessions || []).filter(s => s.id !== editingSessId)
+                          const out = applyCommercialDays([...others, cand], commercialTermsFrom(form)).find(s => s.id === cand.id) || cand
+                          return (
+                            <div className="text-[11px] space-y-0.5">
+                              <p className="text-gray-600 font-semibold">⏱ {h} שעות עבודה{out.commercialDateHours && out.commercialDateHours !== h ? ` · ${out.commercialDateHours} שעות באותו יום` : ''}</p>
+                              {out.commercialOvertimeAmount > 0 && <p className="text-orange-600 font-semibold">חריגה של {out.commercialOvertimeHours} ש׳ = {formatILS(out.commercialOvertimeAmount)} + מע״מ</p>}
+                              {out.commercialExtraDay && <p className="text-orange-600 font-semibold">➕ יום מעבר למכסה{Number(out.commercialExtraDayAmount) > 0 ? ` = ${formatILS(out.commercialExtraDayAmount)} + מע״מ` : ''}</p>}
+                            </div>
+                          )
+                        })()}
+                      </div>
+                    )}
                     <Field label="מיקום">
                       <Input value={newSess.setLocation || ''} onChange={v => setNewSess(s => ({ ...s, setLocation: v }))} placeholder="למשל: תל אביב, סטודיו, ירושלים..." />
                     </Field>
@@ -2904,7 +2998,7 @@ export default function IncomePage() {
                       <Input value={newSess.commercialNote} onChange={v => setNewSess(s => ({ ...s, commercialNote: v }))} placeholder="למשל: צילום בסטודיו, פגישת הפקה..." />
                     </Field>
 
-                    {newSess.type === 'צילום' && contractDays > 0 && (
+                    {isCommShoot && contractDays > 0 && (
                       <div className={`flex items-center justify-between px-3 py-2 rounded-lg text-xs font-semibold ${shootDaysUsed >= contractDays ? 'bg-red-50 text-red-700' : 'bg-orange-50 text-orange-700'}`}>
                         <span>📷 ימי צילום</span>
                         <span>{shootDaysUsed} / {contractDays}</span>
@@ -4015,13 +4109,15 @@ function IncomeCard({ item, onEdit, onReceive, onUndo, onWorkLog, onClose, onReo
             })()}
           </div>
           {item.projectType === 'commercial' && (item.commercialClient || item.commercialShootDaysContract) && (() => {
-            const shootDays = (item.sessions || []).filter(s => s.type === 'צילום').length
+            const shootDays = commercialShootDaysUsed(item.sessions)
             const contract = Number(item.commercialShootDaysContract) || 0
+            const extras = commercialExtrasSummary(item.sessions)
             return (
               <p className={`text-xs mt-1 font-medium ${hasGradient ? 'text-white text-opacity-80' : 'text-orange-500'}`}>
                 {item.commercialClient && <span>{item.commercialClient}</span>}
                 {item.commercialClient && contract > 0 && ' · '}
                 {contract > 0 && <span>📷 {shootDays}/{contract} ימי צילום</span>}
+                {extras.total > 0 && <span>{(item.commercialClient || contract > 0) ? ' · ' : ''}➕ תוספות {formatILS(extras.total)} + מע״מ</span>}
               </p>
             )
           })()}

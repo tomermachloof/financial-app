@@ -200,3 +200,102 @@ export const describePhotoDayCalc = (ws) => {
   if (Math.abs(calc.total - (Number(ws.amount) || 0)) > 0.05) return null
   return { hours: calc.hours, baseHours: calc.baseHours, lines: calc.breakdown, total: calc.total }
 }
+
+// ── חוזה מסחרי (קמפיין): מכסת ימי עבודה, אורך יום עבודה, שעה חורגת ויום נוסף ──
+// בחוזה מסחרי הסכום קבוע מראש והרישומים הם תיעוד. כאן מחושבות רק התוספות שהחוזה מזכה בהן (לפני מע״מ):
+//   • שעות מעבר לאורך יום העבודה — לפי רבעי שעה; יום עבודה נמדד מתחילת עבודה (כולל איפור ושיער) עד סיום, בלי נסיעות.
+//   • ימי עבודה מעבר למכסה — מחיר קבוע ליום. סטילס ווידאו נספרים יחד; כמה רישומים באותו תאריך = יום אחד.
+export const isCommercialShootType = (t) => t === 'צילום' || t === 'סטילס'
+
+// שעות העבודה של רישום (רבעי שעה) — null אם חסרה שעת התחלה או סיום
+export const commercialSessionHours = (s) => {
+  if (!s || !s.shootStart || !s.shootEnd) return null
+  const h = roundUpQuarter(timeDiffHours(s.shootStart, s.shootEnd))
+  return h > 0 ? h : null
+}
+
+const posNum = (v) => { const x = Number(v); return Number.isFinite(x) && x > 0 ? x : 0 }
+
+// תנאי החוזה המסחרי מתוך הכנסה / טופס
+export const commercialTermsFrom = (src) => ({
+  quota: posNum(src && src.commercialShootDaysContract),
+  dayHours: posNum(src && src.commercialDayHours),
+  overtimeRate: posNum(src && src.commercialOvertimeRate),
+  extraDayRate: posNum(src && src.commercialExtraDayRate),
+})
+
+const COMMERCIAL_CALC_KEYS = ['commercialDateHours', 'commercialOvertimeHours', 'commercialOvertimeAmount', 'commercialExtraDay', 'commercialExtraDayAmount']
+
+// חישוב-מחדש של התוספות ברישומי צילום/סטילס. פונקציה טהורה: מחזירה את אותו מערך אם אין שינוי.
+// התוספות נשמרות על הרישום הראשון של כל תאריך. בלי תנאי חוזה — לא נוגע ברישומים (ומנקה רק שדות חישוב ישנים).
+export const applyCommercialDays = (sessions, terms) => {
+  const list = Array.isArray(sessions) ? sessions : []
+  const t = terms || {}
+  const overtimeOn = t.dayHours > 0 && t.overtimeRate > 0
+  const extraOn = t.quota > 0 && t.extraDayRate > 0
+  const patch = new Map()   // אינדקס רישום → שדות חדשים (רק לרישום הראשון בכל תאריך)
+  if (overtimeOn || extraOn) {
+    const groups = new Map()
+    list.forEach((s, i) => {
+      if (!s || !isCommercialShootType(s.type)) return
+      const key = s.date ? 'd' + s.date : 'u' + i
+      if (!groups.has(key)) groups.set(key, { date: s.date || null, idxs: [] })
+      groups.get(key).idxs.push(i)
+    })
+    const ordered = [...groups.values()].sort((a, b) => {
+      if (!a.date && !b.date) return a.idxs[0] - b.idxs[0]
+      if (!a.date) return 1
+      if (!b.date) return -1
+      return a.date.localeCompare(b.date) || a.idxs[0] - b.idxs[0]
+    })
+    ordered.forEach((g, rank) => {
+      let total = 0
+      g.idxs.forEach(i => { total += commercialSessionHours(list[i]) || 0 })
+      const f = {}
+      if (t.dayHours > 0 && total > 0) f.commercialDateHours = round2(total)
+      const over = overtimeOn ? Math.max(0, round2(total - t.dayHours)) : 0
+      if (over > 0) { f.commercialOvertimeHours = over; f.commercialOvertimeAmount = round2(over * t.overtimeRate) }
+      if (extraOn && rank >= t.quota) { f.commercialExtraDay = true; f.commercialExtraDayAmount = round2(t.extraDayRate) }
+      patch.set(g.idxs[0], f)
+    })
+  }
+  let changed = false
+  const out = list.map((s, i) => {
+    if (!s || !isCommercialShootType(s.type)) return s
+    const want = patch.get(i) || {}
+    const same = COMMERCIAL_CALC_KEYS.every(k => (s[k] === undefined ? undefined : s[k]) === (want[k] === undefined ? undefined : want[k]))
+    if (same) return s
+    changed = true
+    const next = { ...s }
+    COMMERCIAL_CALC_KEYS.forEach(k => { delete next[k] })
+    return { ...next, ...want }
+  })
+  return changed ? out : list
+}
+
+// סיכום התוספות של כל הרישומים (לפני מע״מ)
+export const commercialExtrasSummary = (sessions) => {
+  let overtimeHours = 0, overtimeAmount = 0, extraDays = 0, extraDaysAmount = 0
+  ;(Array.isArray(sessions) ? sessions : []).forEach(s => {
+    if (!s) return
+    overtimeHours += Number(s.commercialOvertimeHours) || 0
+    overtimeAmount += Number(s.commercialOvertimeAmount) || 0
+    if (s.commercialExtraDay) { extraDays += 1; extraDaysAmount += Number(s.commercialExtraDayAmount) || 0 }
+  })
+  return {
+    overtimeHours: round2(overtimeHours), overtimeAmount: round2(overtimeAmount),
+    extraDays, extraDaysAmount: round2(extraDaysAmount),
+    total: round2(overtimeAmount + extraDaysAmount),
+  }
+}
+
+// כמה ימי צילום נוצלו מהמכסה: צילום וסטילס יחד; כמה רישומים באותו תאריך = יום אחד; רישום בלי תאריך נספר לעצמו
+export const commercialShootDaysUsed = (sessions) => {
+  const dates = new Set()
+  let undated = 0
+  ;(Array.isArray(sessions) ? sessions : []).forEach(s => {
+    if (!s || !isCommercialShootType(s.type)) return
+    if (s.date) dates.add(s.date); else undated++
+  })
+  return dates.size + undated
+}
