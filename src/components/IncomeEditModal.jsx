@@ -4,6 +4,7 @@ import useStore from '../store/useStore'
 import Modal, { Field, Input, Select, Textarea, SaveButton } from './Modal'
 import { formatILS, formatDate } from '../utils/formatters'
 import PartialPaymentModal from './PartialPaymentModal'
+import { makeFileEntry, getFileBody } from '../lib/cloudFiles'
 
 const EMPTY_NEW_SESS = { type: 'יום צילום', date: '', quantity: '1', rate: '', overtimeHours: '', overtimeRate: '' }
 const SESSION_TYPES  = [
@@ -67,24 +68,32 @@ export default function IncomeEditModal({ item, onClose }) {
     const file = e.target.files?.[0]
     if (!file) return
     const reader = new FileReader()
-    reader.onload = ev => {
-      const newFile = {
+    reader.onload = async ev => {
+      // הקובץ נשמר בענן ומאומת; אם ההעלאה נכשלת — נשמר בתוך הרשומה כמו בעבר (לעולם לא הולך לאיבוד)
+      const newFile = await makeFileEntry({
         id: 'f' + Date.now(),
         type,
-        file: ev.target.result,
         fileName: file.name,
+        dataUrl: ev.target.result,
         uploadedAt: new Date().toISOString(),
-      }
-      updateFutureIncome(item.id, { files: [...files, newFile] })
+      })
+      // קוראים את המצב החי ברגע הכתיבה (ולא את הרשימה מרגע הרינדור) — כדי לא לדרוס קבצים שצורפו בינתיים
+      const live = useStore.getState().futureIncome.find(f => f.id === item.id)
+      const current = getFilesFromItem(live || item)
+      if (current.some(f => f.id === newFile.id)) return
+      updateFutureIncome(item.id, { files: [...current, newFile] })
     }
     reader.readAsDataURL(file)
     e.target.value = ''
   }
 
-  const openFile = (dataUrl, fileName) => {
-    if (!dataUrl) return
-    const isImage = dataUrl.startsWith('data:image/')
-    setViewingFile({ url: dataUrl, name: fileName, isImage })
+  const openFile = (f) => {
+    getFileBody(f)
+      .then(dataUrl => {
+        if (!dataUrl) throw new Error('missing')
+        setViewingFile({ url: dataUrl, name: f.fileName, isImage: dataUrl.startsWith('data:image/') })
+      })
+      .catch(() => alert('לא הצלחתי לפתוח את הקובץ. בדוק שיש חיבור לאינטרנט ונסה שוב.'))
   }
 
   const removeFile = (fileId) => {
@@ -220,7 +229,7 @@ export default function IncomeEditModal({ item, onClose }) {
                     <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ${isInvoice ? 'bg-blue-100 text-blue-700' : 'bg-green-100 text-green-700'}`}>
                       {isInvoice ? 'חשבונית' : 'פירוט תשלום'}
                     </span>
-                    <button type="button" onClick={() => openFile(f.file, f.fileName)} className="text-xs text-blue-600 underline truncate text-right">
+                    <button type="button" onClick={() => openFile(f)} className="text-xs text-blue-600 underline truncate text-right">
                       {f.fileName}
                     </button>
                     {f.uploadedAt && <span className="text-[10px] text-gray-400 shrink-0">{formatDate(f.uploadedAt)}</span>}

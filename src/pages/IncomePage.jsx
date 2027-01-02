@@ -3,6 +3,7 @@ import { useState, useEffect, useRef } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import useStore from '../store/useStore'
 import { baseToBank, incomeRemainingBase, isOutgoingIncomeItem } from '../lib/incomeMath'
+import { makeFileEntry, makePulseInvoice, getFileBody, countInlineFiles, migrateIncomeFilesToCloud, pulseInvoiceEntry, pulseHasInvoice } from '../lib/cloudFiles'
 import Modal, { Field, Input, Select, Textarea, SaveButton, DeleteButton } from '../components/Modal'
 import TimePicker from '../components/TimePicker'
 import Backdrop from '../components/Backdrop'
@@ -345,8 +346,9 @@ const readFileAsDataUrl = (file) => new Promise((resolve, reject) => {
   reader.onerror = reject
   reader.readAsDataURL(file)
 })
+// (קובץ שנשמר בענן אין לו `file` — לכן השוואת תוכן רק כששני הצדדים נושאים תוכן)
 const sameFileEntry = (a, b) =>
-  a.id === b.id || (a.type === b.type && a.fileName === b.fileName && a.file === b.file)
+  a.id === b.id || (a.file != null && a.type === b.type && a.fileName === b.fileName && a.file === b.file)
 // מחזיר רשימה חדשה עם הקובץ; אם אותו קובץ כבר קיים — מחזיר את הרשימה כמות שהיא
 const withFileEntry = (list, entry) =>
   (list || []).some(f => sameFileEntry(f, entry)) ? list : [...(list || []), entry]
@@ -404,6 +406,8 @@ export default function IncomePage() {
   const [dragOver, setDragOver] = useState(false)
   const [contractFile, setContractFile] = useState(null) // { dataUrl, fileName } — לתצוגת התווית בלבד
   const [scanReview, setScanReview] = useState(null)     // { result, fileName, projectType } — מסך אישור אחרי סריקת חוזה
+  const [uploadingFile, setUploadingFile] = useState(false) // העלאת קובץ מצורף לענן בתהליך
+  const [migrating, setMigrating] = useState(null)          // null | { done, total } — העברת קבצים קיימים לענן
 
   const contractInputRef = useRef(null)
 
@@ -421,7 +425,8 @@ export default function IncomePage() {
       setAnalyzing(false)
       return
     }
-    const entry = { id: 'contract_' + Date.now(), type: 'contract', file: dataUrl, fileName: file.name, uploadedAt: new Date().toISOString() }
+    // החוזה נשמר בענן ומאומת; אם ההעלאה נכשלת — נשמר בתוך הרשומה כמו בעבר (לעולם לא הולך לאיבוד)
+    const entry = await makeFileEntry({ id: 'contract_' + Date.now(), type: 'contract', fileName: file.name, dataUrl, uploadedAt: new Date().toISOString() })
     const attachedNow = modal !== 'add' && !!modal?.item
     if (attachedNow) appendFileToItem(modal.item.id, entry)
     else setForm(f => ({ ...f, files: withFileEntry(Array.isArray(f.files) ? f.files : [], entry) }))
@@ -523,7 +528,7 @@ export default function IncomePage() {
       // או נכשל, כדי שהמסמך המקורי (לוז/תיאום צילומים) לעולם לא ילך לאיבוד.
       try {
         const dataUrl = await readFileAsDataUrl(file)
-        const fileEntry = { id: 'f' + Date.now(), type: 'schedule', file: dataUrl, fileName: file.name, uploadedAt: new Date().toISOString() }
+        const fileEntry = await makeFileEntry({ id: 'f' + Date.now(), type: 'schedule', fileName: file.name, dataUrl, uploadedAt: new Date().toISOString() })
         if (modal !== 'add' && modal?.item) appendFileToItem(modal.item.id, fileEntry)
         else setForm(f => ({ ...f, files: withFileEntry(Array.isArray(f.files) ? f.files : [], fileEntry) }))
       } catch (fileErr) {
@@ -574,6 +579,28 @@ export default function IncomePage() {
   const totalPendingBank = pendingIncoming.reduce((s, f) => s + baseToBank(f, incomeRemainingBase(f)), 0)
   const totalPendingOutgoing = pending.filter(f => isOutgoingIncomeItem(f)).reduce((s, f) => s + Math.abs(f.amount || 0), 0)
   const totalPendingUsd = pending.filter(f => !isOutgoingIncomeItem(f) && f.currency === 'USD').reduce((s, f) => s + incomeRemainingBase(f), 0)
+
+  // ── העברת קבצים שעדיין שמורים בתוך הנתונים אל הענן (ידנית, בלחיצה) ──
+  const inlineFiles = countInlineFiles(futureIncome)
+  const inlineMb = (inlineFiles.bytes / 1024 / 1024).toFixed(1)
+  const runMigration = async () => {
+    if (migrating) return
+    if (!window.confirm(`להעביר ${inlineFiles.count} קבצים (כ-${inlineMb}MB) לענן?\n\nלפני ההעברה ייווצר גיבוי מלא בענן. כל קובץ נבדק בייט-לבייט לפני שהוא יוצא מהנתונים, וקובץ שנכשל נשאר בדיוק כמו שהיה.`)) return
+    setMigrating({ done: 0, total: inlineFiles.count })
+    try {
+      const r = await migrateIncomeFilesToCloud((done, total) => setMigrating({ done, total }))
+      if (r.error) alert(r.error)
+      else {
+        let msg = `הועברו ${r.moved} קבצים לענן (כ-${(r.bytes / 1024 / 1024).toFixed(1)}MB פונו מהנתונים).`
+        if (r.failed) msg += `\n${r.failed} קבצים לא הועברו ונשארו בדיוק כמו שהיו:\n` + r.failures.slice(0, 5).join('\n')
+        if (r.restorePoint) msg += `\nגיבוי מלא נשמר בענן: ${r.restorePoint}`
+        alert(msg)
+      }
+    } catch (e) {
+      alert('ההעברה נעצרה: ' + (e?.message || e) + '\nמה שכבר הועבר ואומת נשמר תקין, והשאר נשאר כמו שהיה.')
+    }
+    setMigrating(null)
+  }
 
   const location = useLocation()
   const navigate = useNavigate()
@@ -1133,11 +1160,12 @@ export default function IncomePage() {
   }
   const undoReceived = (id, e) => { e.stopPropagation(); markIncomePending(id) }
 
-  const openFile = (f) => {
-    const dataUrl = f.file || ''
+  // מציג תוכן קובץ שכבר נטען. popup = חלון שנפתח מראש (בתוך הלחיצה) עבור קבצים שנטענו מהענן.
+  const showLoadedFile = (dataUrl, fileName, popup) => {
     const isImage = dataUrl.startsWith('data:image/')
     if (isImage) {
-      setViewingFile({ url: dataUrl, name: f.fileName, isImage: true })
+      try { popup?.close() } catch { /* ignore */ }
+      setViewingFile({ url: dataUrl, name: fileName, isImage: true })
       return
     }
     // PDF או קובץ אחר — פתיחה בטאב חדש כ-blob URL (מציג את כל העמודים ב-Safari)
@@ -1149,10 +1177,34 @@ export default function IncomePage() {
       for (let i = 0; i < bytes.length; i++) arr[i] = bytes.charCodeAt(i)
       const blob = new Blob([arr], { type: mime })
       const blobUrl = URL.createObjectURL(blob)
-      window.open(blobUrl, '_blank')
+      if (popup && !popup.closed) popup.location.href = blobUrl
+      else window.open(blobUrl, '_blank')
     } catch {
-      setViewingFile({ url: dataUrl, name: f.fileName, isImage: false })
+      try { popup?.close() } catch { /* ignore */ }
+      setViewingFile({ url: dataUrl, name: fileName, isImage: false })
     }
+  }
+  const openFile = (f) => {
+    // קובץ שהתוכן שלו בתוך הרשומה (פורמט ישן) — בדיוק כמו תמיד, מיידי
+    if (typeof f.file === 'string' && f.file.startsWith('data:')) { showLoadedFile(f.file, f.fileName, null); return }
+    // קובץ שבענן: נטען מהמטמון המקומי או מהענן. חלון ריק נפתח מיד (בתוך הלחיצה) כדי ש-Safari לא יחסום אותו אחרי ההמתנה.
+    const looksImage = /\.(png|jpe?g|gif|webp|heic|heif)$/i.test(f.fileName || '')
+    let popup = null
+    if (!looksImage) {
+      try {
+        popup = window.open('', '_blank')
+        popup?.document.write('<p style="font-family:sans-serif;direction:rtl;padding:16px">טוען את הקובץ…</p>')
+      } catch { popup = null }
+    }
+    getFileBody(f)
+      .then(dataUrl => {
+        if (!dataUrl) throw new Error('missing')
+        showLoadedFile(dataUrl, f.fileName, popup)
+      })
+      .catch(() => {
+        try { popup?.close() } catch { /* ignore */ }
+        alert('לא הצלחתי לפתוח את הקובץ. בדוק שיש חיבור לאינטרנט ונסה שוב.')
+      })
   }
 
   const set = (k, v) => setForm(f => ({ ...f, [k]: v }))
@@ -1288,6 +1340,16 @@ export default function IncomePage() {
       </div>
 
       <div className="px-4 pt-4 space-y-3">
+        {inlineFiles.count > 0 && (
+          <div className="card p-3 border border-blue-100 bg-blue-50 space-y-2">
+            <p className="text-xs font-bold text-blue-700">☁️ {inlineFiles.count} קבצים שמורים בתוך הנתונים (כ-{inlineMb}MB)</p>
+            <p className="text-[11px] text-gray-500">העברה לענן מפנה מקום בטלפון ומאיצה את האפליקציה. לפני ההעברה נוצר גיבוי מלא, וכל קובץ נבדק לפני שהוא יוצא מהנתונים.</p>
+            <button type="button" onClick={runMigration} disabled={!!migrating}
+              className="w-full bg-blue-600 disabled:opacity-60 text-white text-xs font-semibold py-2 rounded-xl">
+              {migrating ? `מעביר… ${migrating.done}/${migrating.total}` : 'העבר קבצים לענן'}
+            </button>
+          </div>
+        )}
         {/* סדר הרשימה = סדר המאגר: הכנסה חדשה נכנסת לראש, ושמירת שינוי מקפיצה אותה לראש (bubbleIncomeToTop) */}
         {visible.map(item => (
           <IncomeCard
@@ -1500,16 +1562,20 @@ export default function IncomePage() {
               const file = e.target.files?.[0]
               if (!file) return
               const reader = new FileReader()
-              reader.onload = ev => {
-                const newFile = {
-                  id: 'f' + Date.now(),
-                  type,
-                  file: ev.target.result,
-                  fileName: file.name,
-                  uploadedAt: new Date().toISOString(),
-                }
-                // קורא את המצב החי ברגע הכתיבה — לא את הרשימה מרגע הרינדור
-                appendFileToItem(liveItem.id, newFile)
+              reader.onload = async ev => {
+                setUploadingFile(true)
+                try {
+                  // הקובץ נשמר בענן ומאומת; אם ההעלאה נכשלת — נשמר בתוך הרשומה כמו בעבר (לעולם לא הולך לאיבוד)
+                  const newFile = await makeFileEntry({
+                    id: 'f' + Date.now(),
+                    type,
+                    fileName: file.name,
+                    dataUrl: ev.target.result,
+                    uploadedAt: new Date().toISOString(),
+                  })
+                  // קורא את המצב החי ברגע הכתיבה — לא את הרשימה מרגע הרינדור
+                  appendFileToItem(liveItem.id, newFile)
+                } finally { setUploadingFile(false) }
               }
               reader.readAsDataURL(file)
               e.target.value = ''
@@ -1576,6 +1642,7 @@ export default function IncomePage() {
                       <input type="file" accept="image/*,application/pdf" className="hidden" onChange={addFile('payment')} />
                     </label>
                   </div>
+                  {uploadingFile && <p className="text-xs text-blue-500 text-center">מעלה את הקובץ לענן…</p>}
                 </div>
 
                 {/* ── תשלומים שהתקבלו ── */}
@@ -3619,19 +3686,25 @@ function ScheduledPaymentsSection({ isEdit, itemId, item, pulses, totalAmount, d
     }))
     setConfirmDelId(null)
   }
-  const setInvoice = (pulseId, invoiceFile, invoiceFileName) =>
-    onSetPulses(pulses.map(p => p.id !== pulseId ? p : { ...p, invoiceFile, invoiceFileName }))
+  const setInvoice = (pulseId, fields) =>
+    onSetPulses(pulses.map(p => p.id !== pulseId ? p : { ...p, ...fields }))
 
   const handleInvoiceFile = (e) => {
     const file = e.target.files?.[0]
     if (!file || !invoicePulseId) return
+    const pulseId = invoicePulseId
     const reader = new FileReader()
-    reader.onload = ev => { setInvoice(invoicePulseId, ev.target.result, file.name); setInvoicePulseId(null) }
+    reader.onload = async ev => {
+      // נשמר בענן ומאומת; אם ההעלאה נכשלת — נשמר בתוך הפעימה כמו בעבר
+      const fields = await makePulseInvoice(pulseId, { dataUrl: ev.target.result, fileName: file.name })
+      setInvoice(pulseId, fields)
+      setInvoicePulseId(null)
+    }
     reader.readAsDataURL(file)
     e.target.value = ''
   }
   const onInvoiceClick = (p) => {
-    if (p.invoiceFile) { onViewFile?.({ file: p.invoiceFile, fileName: p.invoiceFileName }); return }
+    if (pulseHasInvoice(p)) { onViewFile?.(pulseInvoiceEntry(p)); return }
     setInvoicePulseId(p.id)
     setTimeout(() => invoiceInputRef.current?.click(), 0)
   }
@@ -3686,8 +3759,8 @@ function ScheduledPaymentsSection({ isEdit, itemId, item, pulses, totalAmount, d
                       : sp.dueDate ? (sp.dueDate.split('-').reverse().join('/') + (overdue ? ' · באיחור' : '')) : 'ללא תאריך'}
                   </span>
                   {/* חשבונית */}
-                  <button type="button" title={sp.invoiceFile ? 'צפה בחשבונית' : 'העלה חשבונית'} onClick={() => onInvoiceClick(sp)}
-                    className={`w-5 h-5 sm:w-6 sm:h-6 flex items-center justify-center rounded-full text-xs sm:text-sm shrink-0 ${sp.invoiceFile ? 'bg-green-500 text-white active:bg-green-600' : 'bg-gray-100 text-gray-300 active:bg-gray-200'}`}>🧾</button>
+                  <button type="button" title={pulseHasInvoice(sp) ? 'צפה בחשבונית' : 'העלה חשבונית'} onClick={() => onInvoiceClick(sp)}
+                    className={`w-5 h-5 sm:w-6 sm:h-6 flex items-center justify-center rounded-full text-xs sm:text-sm shrink-0 ${pulseHasInvoice(sp) ? 'bg-green-500 text-white active:bg-green-600' : 'bg-gray-100 text-gray-300 active:bg-gray-200'}`}>🧾</button>
                   {!isReceived && (
                     <button type="button" onClick={() => { setEditingId(sp.id); setEditAmount(String(sp.amount ?? '')); setEditDue(sp.dueDate || '') }}
                       className="w-5 h-5 sm:w-6 sm:h-6 flex items-center justify-center text-xs sm:text-sm rounded-full text-gray-400 bg-gray-100 active:bg-gray-200 shrink-0">✏️</button>
